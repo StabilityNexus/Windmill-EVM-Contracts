@@ -593,8 +593,32 @@ contract WindmillExchangeTest is Test {
         assertEq(tokenA.balanceOf(bob) - bobABefore, 200 ether - 0.2 ether);
     }
 
+    /// @dev Two units at 10.25 cost 20.5, rounded up to 21 without reducing the fill.
+    function test_matchOrders_fractionalPaymentKeepsFullQuantity() public {
+        uint256 price = 41 * RAY / 4;
+        uint256 buyId = _createBuyOrder(alice, 21, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 2, price, 0, 0);
+        uint256 beforeB = tokenB.balanceOf(alice);
+        uint256 beforeA = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+
+        assertEq(tokenB.balanceOf(alice) - beforeB, 2);
+        assertEq(tokenA.balanceOf(bob) - beforeA, 21);
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+    }
+
+    /// @dev Reject fills worth less than one payment unit instead of rounding them up.
+    function test_matchOrders_rejectsSubUnitPayment() public {
+        uint256 buyId = _createBuyOrder(alice, 1, RAY / 10, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 1, RAY / 10, 0, 0);
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+    }
+
     /// @dev For any crossing pair, the seller gets at least its own price (before fees), and the
-    ///      buyer pays at most its own price, give or take one wei of tokenB from rounding.
+    ///      buyer pays less than one extra base unit of tokenA per fill.
     function testFuzz_matchOrders_eachMakerGetsItsOwnPrice(
         uint96 buyAmount,
         uint96 sellAmount,
@@ -613,14 +637,11 @@ contract WindmillExchangeTest is Test {
         uint256 bobABefore = tokenA.balanceOf(bob);
         try exchange.matchOrders(buyId, sellId, block.timestamp) { }
         catch (bytes memory reason) {
-            // Only a dust-sized trade may fail, when it rounds to zero tokenB: at the midpoint,
-            // the tokenB the buyer could take is then worth less than 1 wei of tokenA plus 1 wei
-            // of tokenB (takeable * mid < RAY + mid).
             assertEq(reason, abi.encodeWithSelector(ZeroAmount.selector));
             uint256 mid = (askPrice + bidPrice) / 2;
             uint256 affordable = buyAmount * RAY / mid;
             uint256 takeable = affordable < sellAmount ? affordable : sellAmount;
-            assertLt(takeable * mid, RAY + mid, "a non-dust match reverted");
+            assertLt(takeable * mid, RAY, "a non-dust match reverted");
             return;
         }
 
@@ -637,7 +658,7 @@ contract WindmillExchangeTest is Test {
         assertEq(exchange.protocolFeeBps(), 0);
         assertEq(tokenA.balanceOf(bob) - bobABefore, paid - paid / 1000, "seller got the payment");
         assertGe(paid * RAY, bought * askPrice, "seller got less than its own price");
-        assertLe(paid * RAY, (bought + 1) * bidPrice, "buyer paid more than its own price");
+        assertLt(paid * RAY, bought * bidPrice + RAY, "buyer paid more than its own price");
     }
 
     function test_currentPrice_flatOrder_returnsStartPrice() public {
