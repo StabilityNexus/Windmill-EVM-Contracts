@@ -439,19 +439,21 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         settlementPrice = PriceCurve.settlementPrice(buy, sell, ts);
         if (settlementPrice == 0) revert ZeroSettlementPrice();
 
+        // Prices are buy.tokenIn paid per unit of sell.tokenIn received, scaled by RAY. This is
+        // the direction `isMatchable` uses: a buy price is the most the buyer will pay and a
+        // sell price is the least the seller accepts.
         uint256 buyerAffordableQuantity =
-            MathUtils.mulDiv(buy.remainingIn, settlementPrice, MathUtils.RAY);
+            MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, settlementPrice);
         executedQuantity =
             buyerAffordableQuantity < sell.remainingIn ? buyerAffordableQuantity : sell.remainingIn;
 
-        // Compute payment from asset
-        notionalAmount = MathUtils.mulDiv(executedQuantity, MathUtils.RAY, settlementPrice);
-
-        // Recompute asset from floored payment to ensure consistency
-        executedQuantity = MathUtils.mulDiv(notionalAmount, settlementPrice, MathUtils.RAY);
-
-        // If rounding removed the asset amount, the trade is invalid
-        if (executedQuantity == 0) revert ZeroAmount();
+        // Reject dust, then round payment up once. The affordable quantity was rounded
+        // down, so even the ceiling fits the buyer's remaining balance.
+        notionalAmount = MathUtils.mulDiv(executedQuantity, settlementPrice, MathUtils.RAY);
+        if (notionalAmount == 0) revert ZeroAmount();
+        if (mulmod(executedQuantity, settlementPrice, MathUtils.RAY) != 0) {
+            ++notionalAmount;
+        }
 
         buyFilled = (buy.remainingIn - notionalAmount) == 0;
         sellFilled = (sell.remainingIn - executedQuantity) == 0;

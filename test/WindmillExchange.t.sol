@@ -522,6 +522,178 @@ contract WindmillExchangeTest is Test {
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
     }
 
+    // matchOrders — settlement price direction (#33)
+    //
+    // A price is tokenA (what the buyer pays) per tokenB (what the buyer gets), scaled by RAY.
+    // A buy price is the most the buyer will pay; a sell price is the least the seller accepts.
+
+    /// @dev A buy order with a huge price must not take a resting sell order for almost nothing.
+    function test_matchOrders_hugeBuyPriceCannotDrainSellOrder() public {
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0); // at least 1 A per B
+
+        address eve = makeAddr("eve");
+        tokenA.mint(eve, 1);
+        vm.startPrank(eve);
+        tokenA.approve(address(exchange), type(uint256).max);
+        uint256 buyId = exchange.createOrder(
+            address(tokenA), address(tokenB), 1, 2 * (100 ether * RAY) - RAY, 0, 0, 0, 0, true
+        );
+        // 1 wei of tokenA cannot buy any tokenB at a price of ~1e20 A per B.
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+        vm.stopPrank();
+
+        assertEq(exchange.getOrder(sellId).remainingIn, 100 ether, "sell order must be untouched");
+    }
+
+    /// @dev A sell order with a tiny price must not fill a resting buy order above its price.
+    function test_matchOrders_tinySellPriceCannotOverchargeBuyOrder() public {
+        // Alice pays at most 0.5 A per B, so 100 A must buy at least 200 B.
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY / 2, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 1000 ether, 1, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+        uint256 received = tokenB.balanceOf(alice) - aliceBBefore;
+
+        // Settles at the midpoint, ~0.25 A per B, so Alice gets ~400 B for her 100 A.
+        assertGe(received, 200 ether, "buyer paid more than her own price");
+        assertApproxEqRel(received, 400 ether, 1e9);
+        assertFalse(exchange.getOrder(buyId).active, "buy order should be fully filled");
+    }
+
+    /// @dev At 2 A per B, 100 A buys exactly 50 B and both orders fill.
+    function test_matchOrders_settlesAtNonUnitPrice() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, 2 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 50 ether, 2 * RAY, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+
+        assertFalse(exchange.getOrder(buyId).active, "buy should be fully filled");
+        assertFalse(exchange.getOrder(sellId).active, "sell should be fully filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 50 ether);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 100 ether - 0.1 ether); // 0.1% keeper fee
+    }
+
+    /// @dev Batch matching shares the settlement math and must price the same way.
+    function test_matchOrdersBatch_settlesAtNonUnitPrice() public {
+        uint256 buyId = _createBuyOrder(alice, 200 ether, 2 * RAY, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](2);
+        counterOrderIds[0] = _createSellOrder(bob, 50 ether, 2 * RAY, 0, 0);
+        counterOrderIds[1] = _createSellOrder(bob, 50 ether, 2 * RAY, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp);
+
+        assertFalse(exchange.getOrder(buyId).active, "buy should be fully filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 100 ether);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 200 ether - 0.2 ether);
+    }
+
+    /// @dev Two units at 10.25 cost 20.5, rounded up to 21 without reducing the fill.
+    function test_matchOrders_fractionalPaymentKeepsFullQuantity() public {
+        uint256 price = 41 * RAY / 4;
+        uint256 buyId = _createBuyOrder(alice, 21, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 2, price, 0, 0);
+        uint256 beforeB = tokenB.balanceOf(alice);
+        uint256 beforeA = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+
+        assertEq(tokenB.balanceOf(alice) - beforeB, 2);
+        assertEq(tokenA.balanceOf(bob) - beforeA, 21);
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+    }
+
+    /// @dev Rounding is per fill, so it adds up across a batch. At 10.25 the buy order fills 1 unit
+    ///      four times (paying 11 each) and then 2 units (20.5, paid as 21), which uses its whole
+    ///      escrow of 65. The 6 units are worth 61.5, so the buyer pays 3.5 extra over 5 fills.
+    function test_matchOrdersBatch_partialFillRoundingStaysUnderOneUnitPerFill() public {
+        uint256 price = 41 * RAY / 4;
+        uint256 escrow = 65;
+        uint256 buyId = _createBuyOrder(alice, escrow, price, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](5);
+        for (uint256 i = 0; i < 4; i++) {
+            counterOrderIds[i] = _createSellOrder(bob, 1, price, 0, 0);
+        }
+        counterOrderIds[4] = _createSellOrder(bob, 10, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 exchangeABefore = tokenA.balanceOf(address(exchange));
+
+        exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp);
+
+        uint256 bought = tokenB.balanceOf(alice) - aliceBBefore;
+        uint256 paid = exchangeABefore - tokenA.balanceOf(address(exchange));
+        assertEq(bought, 6, "buyer received every unit it could afford");
+        assertEq(paid, escrow, "buyer paid its whole escrow and no more");
+        assertEq(
+            tokenA.balanceOf(bob) - bobABefore, paid, "keeper fee rounds to 0, no protocol fee"
+        );
+        assertFalse(exchange.getOrder(buyId).active, "buy order is exactly used up");
+        assertEq(exchange.getOrder(counterOrderIds[4]).remainingIn, 8, "last sell partly filled");
+
+        assertGt(paid * RAY, bought * price, "rounding cost the buyer something");
+        assertLt(paid * RAY, bought * price + counterOrderIds.length * RAY, "under 1 unit per fill");
+    }
+
+    /// @dev Reject fills worth less than one payment unit instead of rounding them up.
+    function test_matchOrders_rejectsSubUnitPayment() public {
+        uint256 buyId = _createBuyOrder(alice, 1, RAY / 10, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 1, RAY / 10, 0, 0);
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+    }
+
+    /// @dev For any crossing pair, the seller gets at least its own price (before fees), and the
+    ///      buyer pays less than one extra base unit of tokenA per fill.
+    function testFuzz_matchOrders_eachMakerGetsItsOwnPrice(
+        uint96 buyAmount,
+        uint96 sellAmount,
+        uint128 sellPrice,
+        uint128 priceGap
+    ) public {
+        buyAmount = uint96(bound(buyAmount, 1, 1_000_000 ether));
+        sellAmount = uint96(bound(sellAmount, 1, 1_000_000 ether));
+        uint256 askPrice = bound(sellPrice, RAY / 1e6, RAY * 1e6);
+        uint256 bidPrice = askPrice + bound(priceGap, 0, RAY * 1e6);
+
+        uint256 buyId = _createBuyOrder(alice, buyAmount, bidPrice, 0, 0);
+        uint256 sellId = _createSellOrder(bob, sellAmount, askPrice, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        try exchange.matchOrders(buyId, sellId, block.timestamp) { }
+        catch (bytes memory reason) {
+            assertEq(reason, abi.encodeWithSelector(ZeroAmount.selector));
+            uint256 mid = (askPrice + bidPrice) / 2;
+            uint256 affordable = buyAmount * RAY / mid;
+            uint256 takeable = affordable < sellAmount ? affordable : sellAmount;
+            assertLt(takeable * mid, RAY, "a non-dust match reverted");
+            return;
+        }
+
+        uint256 bought = tokenB.balanceOf(alice) - aliceBBefore;
+        // Alice's tokenA was escrowed at creation; what she paid is what left her order.
+        Order memory buyAfter = exchange.getOrder(buyId);
+        uint256 paid = buyAfter.active ? buyAmount - buyAfter.remainingIn : buyAmount;
+        Order memory sellAfter = exchange.getOrder(sellId);
+        uint256 sold = sellAfter.active ? sellAmount - sellAfter.remainingIn : sellAmount;
+
+        assertGt(bought, 0);
+        assertEq(sold, bought, "seller gave what the buyer got");
+        // Only the 0.1% keeper fee comes out: setUp leaves protocolFeeBps at 0.
+        assertEq(exchange.protocolFeeBps(), 0);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, paid - paid / 1000, "seller got the payment");
+        assertGe(paid * RAY, bought * askPrice, "seller got less than its own price");
+        assertLt(paid * RAY, bought * bidPrice + RAY, "buyer paid more than its own price");
+    }
+
     function test_currentPrice_flatOrder_returnsStartPrice() public {
         uint256 startPrice = 3 * RAY;
         uint256 id = _createBuyOrder(alice, 100 ether, startPrice, 0, 0);
