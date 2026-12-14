@@ -609,6 +609,39 @@ contract WindmillExchangeTest is Test {
         assertFalse(exchange.getOrder(sellId).active);
     }
 
+    /// @dev Rounding is per fill, so it adds up across a batch. At 10.25 the buy order fills 1 unit
+    ///      four times (paying 11 each) and then 2 units (20.5, paid as 21), which uses its whole
+    ///      escrow of 65. The 6 units are worth 61.5, so the buyer pays 3.5 extra over 5 fills.
+    function test_matchOrdersBatch_partialFillRoundingStaysUnderOneUnitPerFill() public {
+        uint256 price = 41 * RAY / 4;
+        uint256 escrow = 65;
+        uint256 buyId = _createBuyOrder(alice, escrow, price, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](5);
+        for (uint256 i = 0; i < 4; i++) {
+            counterOrderIds[i] = _createSellOrder(bob, 1, price, 0, 0);
+        }
+        counterOrderIds[4] = _createSellOrder(bob, 10, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 exchangeABefore = tokenA.balanceOf(address(exchange));
+
+        exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp);
+
+        uint256 bought = tokenB.balanceOf(alice) - aliceBBefore;
+        uint256 paid = exchangeABefore - tokenA.balanceOf(address(exchange));
+        assertEq(bought, 6, "buyer received every unit it could afford");
+        assertEq(paid, escrow, "buyer paid its whole escrow and no more");
+        assertEq(
+            tokenA.balanceOf(bob) - bobABefore, paid, "keeper fee rounds to 0, no protocol fee"
+        );
+        assertFalse(exchange.getOrder(buyId).active, "buy order is exactly used up");
+        assertEq(exchange.getOrder(counterOrderIds[4]).remainingIn, 8, "last sell partly filled");
+
+        assertGt(paid * RAY, bought * price, "rounding cost the buyer something");
+        assertLt(paid * RAY, bought * price + counterOrderIds.length * RAY, "under 1 unit per fill");
+    }
+
     /// @dev Reject fills worth less than one payment unit instead of rounding them up.
     function test_matchOrders_rejectsSubUnitPayment() public {
         uint256 buyId = _createBuyOrder(alice, 1, RAY / 10, 0, 0);
