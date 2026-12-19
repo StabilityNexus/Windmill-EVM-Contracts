@@ -142,6 +142,51 @@ contract RejectETHReceiver {
     }
 }
 
+contract GasGriefingETHReceiver {
+    function approveToken(address token, address spender) external {
+        MockERC20(token).approve(spender, type(uint256).max);
+    }
+
+    function createOrder(
+        WindmillExchange exchange,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 startPrice,
+        bool isBuy
+    ) external returns (uint256) {
+        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
+    }
+
+    receive() external payable {
+        while (true) { }
+    }
+}
+
+contract ReturnDataBombETHReceiver {
+    function approveToken(address token, address spender) external {
+        MockERC20(token).approve(spender, type(uint256).max);
+    }
+
+    function createOrder(
+        WindmillExchange exchange,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 startPrice,
+        bool isBuy
+    ) external returns (uint256) {
+        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
+    }
+
+    receive() external payable {
+        assembly {
+            // Allocate and revert with 32 KB (< 10_000 gas) to test returndata-bomb immunity.
+            revert(0, 32768)
+        }
+    }
+}
+
 contract WindmillExchangeTest is Test {
     uint256 internal constant RAY = 1e27;
     /// @dev 2^229 * RAY is a multiple of 2^256, so its low 256 bits are zero. A comparison of
@@ -845,6 +890,7 @@ contract WindmillExchangeTest is Test {
         uint256 askPrice = bound(sellPrice, RAY / 1e6, RAY * 1e6);
         uint256 bidPrice = askPrice + bound(priceGap, 0, RAY * 1e6);
 
+        uint256 aliceABefore = tokenA.balanceOf(alice);
         uint256 buyId = _createBuyOrder(alice, buyAmount, bidPrice, 0, 0);
         uint256 sellId = _createSellOrder(bob, sellAmount, askPrice, 0, 0);
 
@@ -861,14 +907,22 @@ contract WindmillExchangeTest is Test {
         }
 
         uint256 bought = tokenB.balanceOf(alice) - aliceBBefore;
-        // Alice's tokenA was escrowed at creation; what she paid is what left her order.
-        Order memory buyAfter = exchange.getOrder(buyId);
-        uint256 paid = buyAfter.active ? buyAmount - buyAfter.remainingIn : buyAmount;
-        Order memory sellAfter = exchange.getOrder(sellId);
-        uint256 sold = sellAfter.active ? sellAmount - sellAfter.remainingIn : sellAmount;
+        uint256 paid;
+        {
+            // Alice's tokenA was escrowed at creation; subtract any still-escrowed remainder (and
+            // implicitly any auto-refunded unspendable dust returned directly to Alice).
+            Order memory buyAfter = exchange.getOrder(buyId);
+            paid = aliceABefore - tokenA.balanceOf(alice)
+                - (buyAfter.active ? buyAfter.remainingIn : 0);
+            Order memory sellAfter = exchange.getOrder(sellId);
+            assertEq(
+                sellAfter.active ? sellAmount - sellAfter.remainingIn : sellAmount,
+                bought,
+                "seller gave what the buyer got"
+            );
+        }
 
         assertGt(bought, 0);
-        assertEq(sold, bought, "seller gave what the buyer got");
         // Only the 0.1% keeper fee comes out: setUp leaves protocolFeeBps at 0.
         assertEq(exchange.protocolFeeBps(), 0);
         assertEq(tokenA.balanceOf(bob) - bobABefore, paid - paid / 1000, "seller got the payment");
@@ -1482,5 +1536,856 @@ contract WindmillExchangeTest is Test {
 
         exchange.transferOwnership(bob);
         assertEq(exchange.owner(), bob);
+    }
+
+    // ----------------------------------------------------
+    // Settlement Rounding & Dust Conservation Tests (Issue #36)
+    // ----------------------------------------------------
+
+    /// @notice Buyer-limiting at RAY + 1 fills buy cleanly; at 3 * RAY with unspendable 1-wei
+    /// remainder it auto-refunds instead of locking permanently.
+    function test_dust_permanentLock() public {
+        // Case 1: price = RAY + 1, buy = 7, sell = 7 -> executed = 6, notional = 7, sell keeps 1
+        uint256 price = RAY + 1;
+        uint256 buyId = _createBuyOrder(alice, 7, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 7, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        Order memory buy = exchange.getOrder(buyId);
+        Order memory sell = exchange.getOrder(sellId);
+
+        assertFalse(buy.active, "buy order should be completely filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 6, "buyer should receive 6 wei");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 7, "seller should receive full 7 wei");
+        assertTrue(sell.active, "sell order should have 1 wei remaining");
+        assertEq(sell.remainingIn, 1);
+
+        uint256 buyId2 = _createBuyOrder(alice, 100, price, 0, 0);
+        exchange.matchOrders(buyId2, sellId, block.timestamp + 1);
+        assertFalse(exchange.getOrder(sellId).active, "sell remainder should fill");
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId2);
+
+        // Case 2: price = 3 * RAY, buy = 10, sell = 10 -> 1 wei buy remainder auto-refunded cleanly
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId3 = _createBuyOrder(alice, 10, 3 * RAY, 0, 0);
+        uint256 sellId3 = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+        aliceBBefore = tokenB.balanceOf(alice);
+        bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId3, sellId3, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId3).active, "buy must close after dust refund");
+        assertEq(exchange.getOrder(buyId3).remainingIn, 0, "buy remainingIn cleared");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 3, "alice buys 3 tokenB");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 9, "bob receives 9 tokenA");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 9, "1 wei dust refunded to alice");
+        assertEq(exchange.getOrder(sellId3).remainingIn, 7, "sell retains 7");
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellId3);
+
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange tokenA must balance to 0");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange tokenB must balance to 0");
+    }
+
+    /// @notice Buyer-limiting at RAY / 3 consumes full remainingIn with exact conservation.
+    function test_dust_roundingEdgeCase_rayDiv3() public {
+        uint256 price = RAY / 3;
+        uint256 buyId = _createBuyOrder(alice, 7, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active, "buy order should be filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 21, "buyer should receive 21 wei");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 7, "seller should receive 7 wei");
+
+        Order memory sell = exchange.getOrder(sellId);
+        assertTrue(sell.active);
+        assertEq(sell.remainingIn, 79);
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellId);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Buyer-limiting at 3 * RAY - 1 fills 3 for 9 and auto-refunds the 1-wei buy change.
+    function test_dust_roundingEdgeCase_3xRayMinus1() public {
+        uint256 price = 3 * RAY - 1;
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId = _createBuyOrder(alice, 10, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 10, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active, "buy order should close on dust refund");
+        assertEq(exchange.getOrder(buyId).remainingIn, 0, "buy remainingIn must be 0");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 3, "buyer should receive 3 wei");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 9, "seller should receive 9 wei");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 9, "1 wei change auto-refunded");
+
+        Order memory sell = exchange.getOrder(sellId);
+        assertTrue(sell.active);
+        assertEq(sell.remainingIn, 7);
+
+        uint256 buyId2 = _createBuyOrder(alice, 100, price, 0, 0);
+        exchange.matchOrders(buyId2, sellId, block.timestamp + 1);
+        assertFalse(exchange.getOrder(sellId).active);
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId2);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Seller-limiting fills complete across prices while buyer-limiting with high price
+    /// auto-refunds unspendable buyer change cleanly.
+    function test_dust_sellerLimiting_exactFillAndConservation() public {
+        // Seller-limiting at price < RAY (RAY / 3): full 7 sold for ceil(7 * (RAY/3) / RAY) = 3
+        uint256 buyId1 = _createBuyOrder(alice, 100, RAY / 3, 0, 0);
+        uint256 sellId1 = _createSellOrder(bob, 7, RAY / 3, 0, 0);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrders(buyId1, sellId1, block.timestamp + 1);
+        assertFalse(exchange.getOrder(sellId1).active, "sell must fill at RAY / 3");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 7);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 3);
+        assertEq(exchange.getOrder(buyId1).remainingIn, 97);
+
+        // Seller-limiting at price > RAY (3 * RAY - 1): full 7 sold for ceil(7*(3*RAY-1)/RAY) = 21
+        uint256 buyId2 = _createBuyOrder(alice, 100, 3 * RAY - 1, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, 7, 3 * RAY - 1, 0, 0);
+        aliceBBefore = tokenB.balanceOf(alice);
+        bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrders(buyId2, sellId2, block.timestamp + 1);
+        assertFalse(exchange.getOrder(sellId2).active, "sell must fill at 3 * RAY - 1");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 7);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 21);
+        assertEq(exchange.getOrder(buyId2).remainingIn, 79);
+
+        // Buyer-limiting at 4 * RAY with 9 quote vs 10 base: fills 2 for 8, auto-refunds 1 wei
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId3 = _createBuyOrder(alice, 9, 4 * RAY, 0, 0);
+        uint256 sellId3 = _createSellOrder(bob, 10, 4 * RAY, 0, 0);
+        aliceBBefore = tokenB.balanceOf(alice);
+        bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrders(buyId3, sellId3, block.timestamp + 1);
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 2, "executedQuantity must be 2");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 8, "notionalAmount must be 8");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 8, "1 wei buy dust auto-refunded");
+        assertFalse(exchange.getOrder(buyId3).active, "buy must deactivate on dust refund");
+        assertEq(exchange.getOrder(buyId3).remainingIn, 0, "buy remainingIn must be 0");
+        assertEq(exchange.getOrder(sellId3).remainingIn, 8);
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId1);
+        vm.prank(alice);
+        exchange.cancelOrder(buyId2);
+        vm.prank(bob);
+        exchange.cancelOrder(sellId3);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Orders smaller than 1 unit of counter-token revert ZeroAmount and stay cancellable.
+    function test_dust_subUnitOrder_revertsZeroAmountAndCancelsCleanly() public {
+        // High price: 1 wei of quote cannot buy 1 wei of asset at 3 * RAY
+        uint256 buyId = _createBuyOrder(alice, 1, 3 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100, 3 * RAY, 0, 0);
+
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        uint256 aliceABefore = tokenA.balanceOf(alice);
+        vm.prank(alice);
+        exchange.cancelOrder(buyId);
+        assertEq(tokenA.balanceOf(alice), aliceABefore + 1);
+
+        // Low price: 1 wei of asset is worth < 1 wei of quote at RAY / 3
+        uint256 buyId2 = _createBuyOrder(alice, 100, RAY / 3, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, 1, RAY / 3, 0, 0);
+
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId2, sellId2, block.timestamp + 1);
+
+        uint256 bobBBefore = tokenB.balanceOf(bob);
+        vm.prank(bob);
+        exchange.cancelOrder(sellId2);
+        assertEq(tokenB.balanceOf(bob), bobBBefore + 1);
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellId);
+        vm.prank(alice);
+        exchange.cancelOrder(buyId2);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Buyer-limiting at very high price auto-refunds unspendable change instead of
+    /// overpaying or trapping dust.
+    function test_dust_highPrice_noBuyerOverpayment() public {
+        uint256 price = 1000 * RAY;
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId = _createBuyOrder(alice, 1499, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 keeperABefore = tokenA.balanceOf(address(this));
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 1, "executedQuantity must be 1");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 999, "seller receives 1000 - 1 keeper fee");
+        assertEq(tokenA.balanceOf(address(this)) - keeperABefore, 1, "keeper receives 1 wei fee");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 1000, "499 wei dust auto-refunded");
+
+        Order memory buy = exchange.getOrder(buyId);
+        assertFalse(buy.active, "buy must deactivate after dust refund");
+        assertEq(buy.remainingIn, 0, "buy remainingIn must be 0");
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellId);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Low-price sub-unit sellers revert cleanly, and full 1e9 asset fill pays 1 wei.
+    function test_dust_lowPrice_antiDrain() public {
+        uint256 price = RAY / 1e9;
+
+        // 1 wei of asset is worth < 1 wei of quote -> must revert ZeroAmount()
+        uint256 buyId1 = _createBuyOrder(alice, 100, price, 0, 0);
+        uint256 sellId1 = _createSellOrder(bob, 1, price, 0, 0);
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.matchOrders(buyId1, sellId1, block.timestamp + 1);
+
+        // 1e9 wei of asset equals 1 wei quote cleanly with zero overpayment
+        uint256 buyId2 = _createBuyOrder(alice, 100, price, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, 1e9, price, 0, 0);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId2, sellId2, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 1e9);
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 1, "buyer pays 1");
+        assertFalse(exchange.getOrder(sellId2).active, "sell must fill cleanly");
+        assertEq(exchange.getOrder(buyId2).remainingIn, 99);
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId1);
+        vm.prank(bob);
+        exchange.cancelOrder(sellId1);
+        vm.prank(alice);
+        exchange.cancelOrder(buyId2);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Auto-refunds unspendable buyer dust at prices > 2*RAY and charges zero fees
+    /// on the refunded dust.
+    function test_dust_autoRefund_buyRemainder_highPriceAndFees() public {
+        // Case 1: price = 3 * RAY, buy = 10, sell = 10 -> executed = 3, seller = 9, refund = 1
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId1 = _createBuyOrder(alice, 10, 3 * RAY, 0, 0);
+        uint256 sellId1 = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId1, sellId1, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 3, "executedQuantity must be 3");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 9, "seller receives 9");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 9, "buyer refunded 1 wei tokenA");
+        assertFalse(exchange.getOrder(buyId1).active, "buy must be deactivated");
+        assertEq(exchange.getOrder(buyId1).remainingIn, 0, "buy remainingIn must be 0");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+
+        // Case 2: price = 4 * RAY, buy = 9, sell = 10 -> executed = 2, seller = 8, refund = 1
+        aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId2 = _createBuyOrder(alice, 9, 4 * RAY, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, 10, 4 * RAY, 0, 0);
+        aliceBBefore = tokenB.balanceOf(alice);
+        bobABefore = tokenA.balanceOf(bob);
+
+        exchange.matchOrders(buyId2, sellId2, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 2, "executedQuantity must be 2");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 8, "seller receives 8");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 8, "buyer refunded 1 wei tokenA");
+        assertFalse(exchange.getOrder(buyId2).active, "buy must be deactivated");
+        assertEq(exchange.getOrder(buyId2).remainingIn, 0, "buy remainingIn must be 0");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+
+        // Fee-bearing case: protocolFeeBps = 200, price = 4 * RAY, buy = 10_001, sell = 5_000
+        address treasuryAddr = makeAddr("treasury");
+        exchange.setProtocolFee(treasuryAddr, 200);
+        aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId3 = _createBuyOrder(alice, 10_001, 4 * RAY, 0, 0);
+        uint256 sellId3 = _createSellOrder(bob, 5_000, 4 * RAY, 0, 0);
+        bobABefore = tokenA.balanceOf(bob);
+        uint256 keeperABefore = tokenA.balanceOf(address(this));
+
+        exchange.matchOrders(buyId3, sellId3, block.timestamp + 1);
+
+        // 10_001 -> executed 2_500, notional 10_000, refund 1 (zero fees on refund)
+        assertEq(tokenA.balanceOf(address(this)) - keeperABefore, 10, "keeper fee on 10_000");
+        assertEq(tokenA.balanceOf(treasuryAddr), 200, "protocol fee on 10_000");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 9_790, "seller net = 10_000 - 210");
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 10_000, "buyer refunded 1 wei fee-free");
+        assertFalse(exchange.getOrder(buyId3).active);
+        assertEq(exchange.getOrder(buyId3).remainingIn, 0);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellId1);
+        vm.prank(bob);
+        exchange.cancelOrder(sellId2);
+        vm.prank(bob);
+        exchange.cancelOrder(sellId3);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    /// @notice Batch matching exits cleanly when primary closes via buy dust refund
+    /// without attempting further matches against the deactivated primary.
+    function test_dust_matchOrdersBatch_autoRefund_exitsCleanly() public {
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 aliceBStart = tokenB.balanceOf(alice);
+        uint256 bobAStart = tokenA.balanceOf(bob);
+
+        uint256 buyId = _createBuyOrder(alice, 10, 3 * RAY, 0, 0);
+        uint256[] memory sellIds = new uint256[](3);
+        sellIds[0] = _createSellOrder(bob, 2, 3 * RAY, 0, 0);
+        sellIds[1] = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+        sellIds[2] = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+
+        exchange.matchOrdersBatch(buyId, sellIds, block.timestamp + 1);
+
+        // sellIds[0]: 2 bought for 6; sellIds[1]: 1 bought for 3 -> 1 wei buy dust refunded, break
+        assertFalse(exchange.getOrder(buyId).active, "buy primary deactivated");
+        assertEq(exchange.getOrder(buyId).remainingIn, 0, "buy remainingIn == 0");
+        assertEq(tokenB.balanceOf(alice) - aliceBStart, 3);
+        assertEq(tokenA.balanceOf(bob) - bobAStart, 9);
+        assertEq(aliceAStart - tokenA.balanceOf(alice), 9, "1 wei dust refunded");
+        assertFalse(exchange.getOrder(sellIds[0]).active);
+        assertEq(exchange.getOrder(sellIds[1]).remainingIn, 9);
+        assertTrue(exchange.getOrder(sellIds[2]).active);
+        assertEq(exchange.getOrder(sellIds[2]).remainingIn, 10, "sellIds[2] untouched");
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellIds[1]);
+        vm.prank(bob);
+        exchange.cancelOrder(sellIds[2]);
+        assertEq(tokenA.balanceOf(address(exchange)), 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    struct FuzzDustCtx {
+        address treasury;
+        uint256 totalABefore;
+        uint256 nonAliceABefore;
+        uint256 aliceBBefore;
+        uint256 totalBBefore;
+        uint256 buyId;
+        uint256 sellId;
+    }
+
+    function _totalTokenA(address treasuryAddr) internal view returns (uint256) {
+        return tokenA.balanceOf(alice) + tokenA.balanceOf(bob) + tokenA.balanceOf(address(this))
+            + tokenA.balanceOf(treasuryAddr);
+    }
+
+    function _assertDustInvariants(
+        FuzzDustCtx memory ctx,
+        uint256 buyAmt,
+        uint256 sellAmt,
+        uint256 price
+    ) internal {
+        uint256 notionalPaid = (_totalTokenA(ctx.treasury) - tokenA.balanceOf(alice))
+            - ctx.nonAliceABefore;
+        uint256 qtyReceived = tokenB.balanceOf(alice) - ctx.aliceBBefore;
+
+        assertLe(notionalPaid, buyAmt, "notional exceeded buy.remainingIn");
+        assertLe(qtyReceived, sellAmt, "executedQuantity exceeded sell.remainingIn");
+
+        // Verify exact settlement branch and ceiling bound
+        uint256 affordable = MathUtils.mulDiv(buyAmt, RAY, price);
+        uint256 expectedExec = affordable < sellAmt ? affordable : sellAmt;
+        assertEq(qtyReceived, expectedExec, "unexpected executedQuantity branch");
+        assertGe(notionalPaid * RAY, qtyReceived * price, "notional rounded down");
+        assertLt(notionalPaid * RAY, qtyReceived * price + RAY, "notional over-rounded >= 1 unit");
+
+        Order memory buy = exchange.getOrder(ctx.buyId);
+        Order memory sell = exchange.getOrder(ctx.sellId);
+
+        if (buy.active) {
+            assertEq(buy.remainingIn, buyAmt - notionalPaid, "unexpected buy remainingIn");
+            if (price / 2 > RAY) {
+                assertGe(
+                    MathUtils.mulDiv(buy.remainingIn, RAY, price / 2),
+                    1,
+                    "active buy order left with provably unspendable dust"
+                );
+            }
+            vm.prank(alice);
+            exchange.cancelOrder(ctx.buyId);
+        } else if (buyAmt > notionalPaid) {
+            assertEq(buy.remainingIn, 0, "dust-refunded buy must have remainingIn == 0");
+            assertGt(price / 2, RAY, "buy closed early when cheaper ask could fill <= RAY");
+            assertEq(
+                MathUtils.mulDiv(buyAmt - notionalPaid, RAY, price / 2),
+                0,
+                "buy closed early despite fillable remainder at cheaper ask"
+            );
+        }
+
+        if (sell.active) {
+            assertEq(sell.remainingIn, sellAmt - qtyReceived, "unexpected sell remainingIn");
+            vm.prank(bob);
+            exchange.cancelOrder(ctx.sellId);
+        } else {
+            assertEq(sellAmt, qtyReceived, "sell closed early with unspent remainder");
+        }
+    }
+
+    /// @notice Fuzzes arbitrary order amounts, prices, and protocol fees to verify exact
+    /// balance conservation, solvency, both settlement branches, and zero premature dust closure.
+    function testFuzz_settlement_solvencyAndNoBuyerDust(
+        uint96 buyAmt,
+        uint96 sellAmt,
+        uint128 price,
+        uint16 feeBps
+    ) public {
+        vm.assume(buyAmt > 0 && sellAmt > 0);
+        vm.assume(price > 0);
+        feeBps = uint16(bound(feeBps, 0, 500));
+
+        {
+            uint256 affordable = MathUtils.mulDiv(buyAmt, RAY, price);
+            uint256 execQty = affordable < sellAmt ? affordable : sellAmt;
+            vm.assume(MathUtils.mulDiv(execQty, price, RAY) > 0);
+        }
+
+        tokenA.mint(alice, buyAmt);
+        tokenB.mint(bob, sellAmt);
+        FuzzDustCtx memory ctx;
+        ctx.treasury = makeAddr("treasury");
+        exchange.setProtocolFee(ctx.treasury, feeBps);
+
+        ctx.totalABefore = _totalTokenA(ctx.treasury);
+        ctx.nonAliceABefore = ctx.totalABefore - tokenA.balanceOf(alice);
+        ctx.aliceBBefore = tokenB.balanceOf(alice);
+        ctx.totalBBefore = ctx.aliceBBefore + tokenB.balanceOf(bob);
+
+        ctx.buyId = _createBuyOrder(alice, buyAmt, price, 0, 0);
+        ctx.sellId = _createSellOrder(bob, sellAmt, price, 0, 0);
+
+        exchange.matchOrders(ctx.buyId, ctx.sellId, block.timestamp + 1);
+
+        _assertDustInvariants(ctx, buyAmt, sellAmt, price);
+
+        assertEq(_totalTokenA(ctx.treasury), ctx.totalABefore, "tokenA conservation violated");
+        assertEq(
+            tokenB.balanceOf(alice) + tokenB.balanceOf(bob),
+            ctx.totalBBefore,
+            "tokenB conservation violated"
+        );
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds leftover tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds leftover tokenB");
+    }
+
+    /// @notice Verifies WETH dust refunds fall back to ERC-20 WETH when the maker rejects ETH,
+    /// while preserving native ETH refunds for EOAs and EthTransferFailed on ordinary payouts.
+    function test_dust_wethRefund_fallbackForEthRejectingMaker() public {
+        RejectETHReceiver rejecter = new RejectETHReceiver();
+
+        // 1. ETH-rejecting buyer funded with WETH: buy = 10 vs sell = 10 at 3 * RAY -> 1 wei WETH
+        vm.deal(address(rejecter), 10);
+        vm.prank(address(rejecter));
+        weth.deposit{ value: 10 }();
+        rejecter.approveToken(address(weth), address(exchange));
+        uint256 buyId =
+            rejecter.createOrder(exchange, address(weth), address(tokenB), 10, 3 * RAY, true);
+        vm.prank(bob);
+        uint256 sellId =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+
+        uint256 bobEthBefore = bob.balance;
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(address(rejecter)), 3, "rejecter buys 3 tokenB");
+        assertEq(bob.balance - bobEthBefore, 9, "seller still receives native ETH");
+        assertEq(weth.balanceOf(address(rejecter)), 1, "buy dust refunded as WETH");
+        assertEq(address(rejecter).balance, 0, "rejecter holds no ETH");
+        assertFalse(exchange.getOrder(buyId).active, "buy closed after dust refund");
+        assertEq(exchange.getOrder(buyId).remainingIn, 0, "buy remainingIn cleared");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+        vm.prank(bob);
+        exchange.cancelOrder(sellId);
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+
+        // 2. EOA buyer still receives native ETH dust refund
+        vm.prank(alice);
+        weth.deposit{ value: 10 }();
+        uint256 aliceWethBefore = weth.balanceOf(alice);
+        uint256 aliceEthBefore = alice.balance;
+        bobEthBefore = bob.balance;
+        vm.prank(alice);
+        uint256 aliceBuy =
+            exchange.createOrder(address(weth), address(tokenB), 10, 3 * RAY, 0, 0, 0, 0, true);
+        vm.prank(bob);
+        uint256 bobSell =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+
+        exchange.matchOrders(aliceBuy, bobSell, block.timestamp + 1);
+
+        assertEq(aliceWethBefore - weth.balanceOf(alice), 10, "alice spent 10 WETH");
+        assertEq(alice.balance - aliceEthBefore, 1, "EOA dust refund paid in native ETH");
+        assertEq(bob.balance - bobEthBefore, 9, "seller paid 9 native ETH");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+        vm.prank(bob);
+        exchange.cancelOrder(bobSell);
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+
+        // 3. Ordinary WETH->ETH payout to an ETH-rejecting buyer still reverts with EthTransferFailed
+        tokenA.mint(address(rejecter), 10);
+        rejecter.approveToken(address(tokenA), address(exchange));
+        uint256 rejecterBuy =
+            rejecter.createOrder(exchange, address(tokenA), address(weth), 10, RAY, true);
+        vm.prank(alice);
+        weth.deposit{ value: 10 }();
+        vm.prank(alice);
+        uint256 aliceSellWeth =
+            exchange.createOrder(address(weth), address(tokenA), 10, RAY, 0, 0, 0, 0, false);
+
+        vm.expectRevert(EthTransferFailed.selector);
+        exchange.matchOrders(rejecterBuy, aliceSellWeth, block.timestamp + 1);
+    }
+
+    /// @notice Does not prematurely refund a buy remainder that can still fill at a cheaper ask
+    /// (both against sell's price < buy.price and down toward 0), in matchOrders and matchOrdersBatch.
+    function test_dust_mixedPrice_buyRemainderMatchable() public {
+        // Case A (sequential): buy = 6 @ 4*RAY vs sell1 = 1 @ 2*RAY (s.price = 3*RAY, notional = 3)
+        // leaves 3 wei buy remainder, which is < 4 but >= 2*RAY (minSettlement), so it fills sell2.
+        uint256 aliceABefore = tokenA.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobBBefore = tokenB.balanceOf(bob);
+
+        uint256 buyId = _createBuyOrder(alice, 6, 4 * RAY, 0, 0);
+        uint256 sellId1 = _createSellOrder(bob, 1, 2 * RAY, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, 1, 2 * RAY, 0, 0);
+
+        exchange.matchOrders(buyId, sellId1, block.timestamp + 1);
+
+        assertTrue(exchange.getOrder(buyId).active, "buy 3 wei remains matchable");
+        assertEq(exchange.getOrder(buyId).remainingIn, 3, "buy remainingIn is 3");
+        assertFalse(exchange.getOrder(sellId1).active, "sell1 filled");
+        assertEq(tokenA.balanceOf(address(exchange)), 3, "3 tokenA remains in escrow");
+
+        exchange.matchOrders(buyId, sellId2, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active, "buy closed after 2nd match");
+        assertFalse(exchange.getOrder(sellId2).active, "sell2 filled");
+        assertEq(aliceABefore - tokenA.balanceOf(alice), 6, "alice spent all 6 tokenA");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 6, "bob received all 6 tokenA");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 2, "alice received 2 tokenB");
+        assertEq(bobBBefore - tokenB.balanceOf(bob), 2, "bob spent 2 tokenB");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+
+        // Case B (cheaper ask down to midpoint 1.5*RAY, batch): buy = 11 @ 3*RAY vs
+        // [sell1 = 3 @ 3*RAY, sell2 = 1 @ 1 wei] -> 2 wei remainder fills sell2 at 1.5*RAY.
+        aliceABefore = tokenA.balanceOf(alice);
+        aliceBBefore = tokenB.balanceOf(alice);
+
+        uint256 batchBuy = _createBuyOrder(alice, 11, 3 * RAY, 0, 0);
+        uint256[] memory sellIds = new uint256[](2);
+        sellIds[0] = _createSellOrder(bob, 3, 3 * RAY, 0, 0);
+        sellIds[1] = _createSellOrder(bob, 1, 1, 0, 0);
+
+        exchange.matchOrdersBatch(batchBuy, sellIds, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(batchBuy).active, "batchBuy filled all 11");
+        assertFalse(exchange.getOrder(sellIds[0]).active, "sell1 filled in batch");
+        assertFalse(exchange.getOrder(sellIds[1]).active, "sell2 filled in batch");
+        assertEq(aliceABefore - tokenA.balanceOf(alice), 11, "alice spent 11 in batch");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 4, "alice received 4 in batch");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+    }
+
+    /// @notice Does not classify a sell remainder < RAY/price as dust because higher future bids
+    /// can lift settlementPrice >= RAY and fill it cleanly (sequential and batch).
+    function test_dust_mixedPrice_sellRemainderMatchable() public {
+        // 1. matchOrdersBatch: sell = 5 @ RAY/2 against [buy1 = 2 @ RAY/2, buy2 = 2 @ 2*RAY]
+        uint256 aliceABefore = tokenA.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobBBefore = tokenB.balanceOf(bob);
+
+        uint256 sellId = _createSellOrder(bob, 5, RAY / 2, 0, 0);
+        uint256[] memory buyIds = new uint256[](2);
+        buyIds[0] = _createBuyOrder(alice, 2, RAY / 2, 0, 0);
+        buyIds[1] = _createBuyOrder(alice, 2, 2 * RAY, 0, 0);
+
+        exchange.matchOrdersBatch(sellId, buyIds, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(sellId).active, "sell must close after both matches");
+        assertFalse(exchange.getOrder(buyIds[0]).active, "buy 1 must be filled");
+        assertFalse(exchange.getOrder(buyIds[1]).active, "buy 2 must be filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 5, "alice receives all 5 tokenB");
+        assertEq(bobBBefore - tokenB.balanceOf(bob), 5, "bob spends all 5 tokenB");
+        assertEq(aliceABefore - tokenA.balanceOf(alice), 4, "alice spends 4 tokenA (2 + 2)");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 4, "bob receives 4 tokenA");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+
+        // 2. Sequential matchOrders keeps 1 wei sell remainder active after first match at RAY/2
+        uint256 sellSeq = _createSellOrder(bob, 5, RAY / 2, 0, 0);
+        uint256 buySeq1 = _createBuyOrder(alice, 2, RAY / 2, 0, 0);
+        uint256 buySeq2 = _createBuyOrder(alice, 2, 2 * RAY, 0, 0);
+
+        exchange.matchOrders(buySeq1, sellSeq, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buySeq1).active, "buySeq1 filled");
+        assertTrue(exchange.getOrder(sellSeq).active, "sellSeq 1 wei remains matchable");
+        assertEq(exchange.getOrder(sellSeq).remainingIn, 1, "sellSeq remainingIn is 1");
+        assertEq(tokenB.balanceOf(address(exchange)), 1, "1 tokenB remains in escrow");
+
+        exchange.matchOrders(buySeq2, sellSeq, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(sellSeq).active, "sellSeq closed after 2nd match");
+        assertFalse(exchange.getOrder(buySeq2).active, "buySeq2 filled");
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+    }
+
+    /// @notice Verifies curve-aware dust classification for dynamic slopes, expiries, and bounds.
+    function test_dust_priceCurve_respectsFutureBounds() public {
+        // 1. Descending buy (slope < 0 with expiry) starts at 4*RAY, reaches 2*RAY -> no dust
+        uint256 expiry = block.timestamp + 2;
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 buyDownExp = _createBuyOrder(alice, 9, 4 * RAY, -int256(RAY), expiry);
+        uint256 sellFlat = _createSellOrder(bob, 2, 4 * RAY, 0, 0);
+        exchange.matchOrders(buyDownExp, sellFlat, block.timestamp + 1);
+        assertTrue(exchange.getOrder(buyDownExp).active, "descending buy stays open for expiry");
+        assertEq(exchange.getOrder(buyDownExp).remainingIn, 1, "1 wei stays escrowed");
+
+        vm.warp(expiry);
+        uint256 sellAtMin = _createSellOrder(bob, 1, 1, 0, 0);
+        exchange.matchOrders(buyDownExp, sellAtMin, block.timestamp + 1);
+        assertFalse(exchange.getOrder(buyDownExp).active, "descending buy fills 1 wei at expiry");
+
+        // 2. Descending buy floored above 2*RAY (minPrice = 4*RAY, expiry = 0) auto-refunds 1 wei
+        vm.prank(alice);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 buyFloored = exchange.createOrder(
+            address(tokenA), address(tokenB), 9, 4 * RAY, -int256(RAY / 1000), 4 * RAY, 0, 0, true
+        );
+        uint256 sellFloored = _createSellOrder(bob, 10, 4 * RAY, 0, 0);
+        exchange.matchOrders(buyFloored, sellFloored, block.timestamp + 1);
+        assertFalse(exchange.getOrder(buyFloored).active, "floored buy refunds 1 wei dust");
+        assertEq(exchange.getOrder(buyFloored).remainingIn, 0, "floored buy remainingIn is 0");
+        vm.prank(bob);
+        exchange.cancelOrder(sellFloored);
+
+        // 3. Descending buy unbounded (slope < 0, expiry == 0, minPrice == 0) stays open
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 buyUnbounded = _createBuyOrder(alice, 9, 4 * RAY, -int256(RAY), 0);
+        uint256 sellUnbounded = _createSellOrder(bob, 10, 4 * RAY, 0, 0);
+        exchange.matchOrders(buyUnbounded, sellUnbounded, block.timestamp + 1);
+        assertTrue(exchange.getOrder(buyUnbounded).active, "unbounded descending buy stays open");
+        assertEq(exchange.getOrder(buyUnbounded).remainingIn, 1, "1 wei remains matchable");
+        vm.prank(alice);
+        exchange.cancelOrder(buyUnbounded);
+        vm.prank(bob);
+        exchange.cancelOrder(sellUnbounded);
+
+        // 4. Ascending buy (slope > 0, startPrice = 4*RAY) has minBuyPrice = 4*RAY -> refunds 1 wei
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint256 buyUp = _createBuyOrder(alice, 9, 4 * RAY, int256(RAY), 0);
+        uint256 sellUp = _createSellOrder(bob, 10, 4 * RAY, 0, 0);
+        exchange.matchOrders(buyUp, sellUp, block.timestamp + 1);
+        assertFalse(exchange.getOrder(buyUp).active, "ascending buy refunds 1 wei dust");
+        assertEq(exchange.getOrder(buyUp).remainingIn, 0, "ascending buy remainingIn is 0");
+        vm.prank(bob);
+        exchange.cancelOrder(sellUp);
+
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+    }
+
+    /// @notice Verifies backed-WETH dust refunds reserve gas and fall back cleanly to ERC-20 WETH
+    /// when the buyer rejects/griefs native ETH via an infinite loop, in both matchOrders and
+    /// matchOrdersBatch.
+    function test_dust_wethRefund_gasGriefingRecipient_fallbackSucceeds() public {
+        GasGriefingETHReceiver griefer = new GasGriefingETHReceiver();
+        vm.deal(address(griefer), 20);
+        vm.prank(address(griefer));
+        weth.deposit{ value: 20 }();
+        griefer.approveToken(address(weth), address(exchange));
+
+        // 1. matchOrders: 10 WETH vs 10 tokenB at 3 * RAY -> 1 wei dust falls back to WETH
+        uint256 buyId =
+            griefer.createOrder(exchange, address(weth), address(tokenB), 10, 3 * RAY, true);
+        vm.prank(bob);
+        uint256 sellId =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+
+        uint256 bobEthBefore = bob.balance;
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(address(griefer)), 3, "griefer receives 3 tokenB");
+        assertEq(bob.balance - bobEthBefore, 9, "seller receives 9 native ETH");
+        assertEq(weth.balanceOf(address(griefer)), 11, "1 wei dust fell back to WETH (10 + 1)");
+        assertEq(address(griefer).balance, 0, "griefer holds 0 ETH");
+        assertFalse(exchange.getOrder(buyId).active, "buy closed cleanly");
+        assertEq(exchange.getOrder(buyId).remainingIn, 0, "buy remainingIn cleared");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+        vm.prank(bob);
+        exchange.cancelOrder(sellId);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+
+        // 2. matchOrdersBatch: primary 10 WETH vs [2, 10, 10] -> mid-batch WETH dust fallback
+        uint256 batchBuyId =
+            griefer.createOrder(exchange, address(weth), address(tokenB), 10, 3 * RAY, true);
+        uint256[] memory sellIds = new uint256[](3);
+        vm.startPrank(bob);
+        sellIds[0] =
+            exchange.createOrder(address(tokenB), address(weth), 2, 3 * RAY, 0, 0, 0, 0, false);
+        sellIds[1] =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+        sellIds[2] =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+        vm.stopPrank();
+
+        bobEthBefore = bob.balance;
+        exchange.matchOrdersBatch(batchBuyId, sellIds, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(address(griefer)), 6, "griefer bought 3 more tokenB in batch");
+        assertEq(bob.balance - bobEthBefore, 9, "seller received 9 ETH across batch");
+        assertEq(weth.balanceOf(address(griefer)), 2, "1 wei dust fell back to WETH (1 + 1)");
+        assertEq(address(griefer).balance, 0, "griefer holds 0 ETH");
+        assertFalse(exchange.getOrder(batchBuyId).active, "batchBuy closed cleanly");
+        assertEq(exchange.getOrder(batchBuyId).remainingIn, 0, "batchBuy remainingIn cleared");
+        assertTrue(exchange.getOrder(sellIds[2]).active, "sellIds[2] untouched after clean break");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+
+        vm.prank(bob);
+        exchange.cancelOrder(sellIds[1]);
+        vm.prank(bob);
+        exchange.cancelOrder(sellIds[2]);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+
+        // 3. Return-data bomb recipient (reverts with 32 KB inside 10_000 gas) falls back cleanly
+        ReturnDataBombETHReceiver bomb = new ReturnDataBombETHReceiver();
+        vm.deal(address(bomb), 10);
+        vm.prank(address(bomb));
+        weth.deposit{ value: 10 }();
+        bomb.approveToken(address(weth), address(exchange));
+        uint256 bombBuyId =
+            bomb.createOrder(exchange, address(weth), address(tokenB), 10, 3 * RAY, true);
+        vm.prank(bob);
+        uint256 bobSellBomb =
+            exchange.createOrder(address(tokenB), address(weth), 10, 3 * RAY, 0, 0, 0, 0, false);
+
+        bobEthBefore = bob.balance;
+        exchange.matchOrders(bombBuyId, bobSellBomb, block.timestamp + 1);
+
+        assertEq(tokenB.balanceOf(address(bomb)), 3, "bomb buys 3 tokenB");
+        assertEq(bob.balance - bobEthBefore, 9, "seller receives 9 native ETH");
+        assertEq(weth.balanceOf(address(bomb)), 1, "1 wei dust fell back to WETH");
+        assertFalse(exchange.getOrder(bombBuyId).active, "bomb buy closed cleanly");
+        assertEq(exchange.getOrder(bombBuyId).remainingIn, 0, "bomb remainingIn cleared");
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+
+        vm.prank(bob);
+        exchange.cancelOrder(bobSellBomb);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function _assertRayDiv3TwoStage(uint256 followUpSellQty, bool useBatch) internal {
+        uint256 price = RAY / 3;
+        uint256 aliceABefore = tokenA.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobBBefore = tokenB.balanceOf(bob);
+
+        uint256 buyId = _createBuyOrder(alice, 3, price, 0, 0);
+        uint256 sellId1 = _createSellOrder(bob, 4, price, 0, 0);
+        uint256 sellId2 = _createSellOrder(bob, followUpSellQty, price, 0, 0);
+
+        if (useBatch) {
+            uint256[] memory sellIds = new uint256[](2);
+            sellIds[0] = sellId1;
+            sellIds[1] = sellId2;
+            vm.expectRevert(ZeroAmount.selector);
+            exchange.matchOrdersBatch(buyId, sellIds, block.timestamp + 1);
+
+            assertEq(tokenA.balanceOf(alice), aliceABefore - 3);
+            assertEq(tokenA.balanceOf(bob), bobABefore);
+            assertEq(tokenB.balanceOf(alice), aliceBBefore);
+            assertEq(tokenB.balanceOf(bob), bobBBefore - 4 - followUpSellQty);
+
+            vm.prank(alice);
+            exchange.cancelOrder(buyId);
+            vm.prank(bob);
+            exchange.cancelOrder(sellId1);
+            vm.prank(bob);
+            exchange.cancelOrder(sellId2);
+        } else {
+            exchange.matchOrders(buyId, sellId1, block.timestamp + 1);
+            assertTrue(exchange.getOrder(buyId).active, "1 wei buy remainder must stay open");
+            assertEq(exchange.getOrder(buyId).remainingIn, 1, "buy remainingIn must be 1");
+            assertFalse(exchange.getOrder(sellId1).active, "sell1 must fill completely");
+
+            vm.expectRevert(ZeroAmount.selector);
+            exchange.matchOrders(buyId, sellId2, block.timestamp + 1);
+
+            assertEq(tokenA.balanceOf(alice), aliceABefore - 3);
+            assertEq(tokenA.balanceOf(bob) - bobABefore, 2, "bob received 2 wei for sell1");
+            assertEq(tokenB.balanceOf(alice) - aliceBBefore, 4, "alice received 4 units");
+            assertEq(bobBBefore - tokenB.balanceOf(bob), 4 + followUpSellQty);
+
+            vm.prank(alice);
+            exchange.cancelOrder(buyId);
+            vm.prank(bob);
+            exchange.cancelOrder(sellId2);
+        }
+
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds 0 tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
+    }
+
+    /// @notice Two-stage fill at flat RAY / 3: buy 3 wei vs sell 4 units leaves 1 wei buy
+    /// remainder whose sub-unit follow-up (1..3 units) reverts ZeroAmount() without
+    /// exceeding the buyer's limit price, and cancels cleanly across matchOrders and
+    /// matchOrdersBatch.
+    function test_dust_rayDiv3_twoStageRemainder_revertsZeroAmountAndCancelsCleanly() public {
+        for (uint256 followUp = 1; followUp <= 3; followUp++) {
+            _assertRayDiv3TwoStage(followUp, false);
+            _assertRayDiv3TwoStage(followUp, true);
+        }
     }
 }
