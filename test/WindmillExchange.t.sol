@@ -3,6 +3,7 @@ pragma solidity ^0.8.23;
 
 import { Test } from "forge-std/Test.sol";
 import { WindmillExchange } from "../src/core/WindmillExchange.sol";
+import { MockERC20 as DecimalMockERC20 } from "../src/mocks/MockERC20.sol";
 import { Order } from "../src/types/OrderTypes.sol";
 import {
     ZeroAddress,
@@ -25,7 +26,9 @@ import {
     InvalidProtocolFee,
     MismatchedValue,
     NativeEthNotSupported,
-    EthTransferFailed
+    EthTransferFailed,
+    KeeperDeadlineExpired,
+    EmptyCounterOrders
 } from "../src/core/WindmillExchange.sol";
 import { OrderNotFound } from "../src/storage/OrderStorage.sol";
 
@@ -401,6 +404,44 @@ contract WindmillExchangeTest is Test {
         );
     }
 
+    /// @dev Prices use raw quote units per raw base unit, scaled by RAY.
+    ///      3000 USDC (6 decimals) per WETH (18 decimals) is therefore 3e18, not 3000e27.
+    function test_matchOrders_success_mixedDecimalsNormalizedPrice() public {
+        DecimalMockERC20 base = new DecimalMockERC20("Wrapped Ether", "WETH", 18);
+        DecimalMockERC20 quote = new DecimalMockERC20("USD Coin", "USDC", 6);
+        uint256 baseAmount = 1e18;
+        uint256 quoteAmount = 3_000e6;
+        uint256 normalizedPrice = (quoteAmount * RAY) / baseAmount;
+        assertEq(normalizedPrice, 3e18, "price should account for the 12-decimal gap");
+
+        base.mint(alice, baseAmount);
+        quote.mint(bob, quoteAmount);
+        vm.prank(alice);
+        base.approve(address(exchange), type(uint256).max);
+        vm.prank(bob);
+        quote.approve(address(exchange), type(uint256).max);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder(
+            address(base), address(quote), baseAmount, normalizedPrice, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(quote), address(base), quoteAmount, normalizedPrice, 0, 0, 0, 0, false
+        );
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        uint256 keeperFee = baseAmount / 1000;
+        assertEq(quote.balanceOf(alice), quoteAmount, "buyer should receive 3000 USDC");
+        assertEq(base.balanceOf(bob), baseAmount - keeperFee, "seller should receive 0.999 WETH");
+        assertEq(base.balanceOf(address(this)), keeperFee, "keeper should receive 0.001 WETH");
+        assertEq(base.balanceOf(address(exchange)), 0, "exchange should release all WETH");
+        assertEq(quote.balanceOf(address(exchange)), 0, "exchange should release all USDC");
+        assertFalse(exchange.getOrder(buyId).active, "buy should be inactive");
+        assertFalse(exchange.getOrder(sellId).active, "sell should be inactive");
+    }
+
     // matchOrders — partial fills
 
     /// @dev Buy order is smaller than sell order → buy fully fills, sell is partial.
@@ -468,6 +509,17 @@ contract WindmillExchangeTest is Test {
         vm.warp(expiry + 1);
         vm.expectRevert(OrderExpired.selector);
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+    }
+
+    /// @notice Reverts with KeeperDeadlineExpired when matchOrders is called past the keeper deadline.
+    function test_matchOrders_revert_keeperDeadlineExpired() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, price, 0, 0);
+
+        vm.warp(100);
+        vm.expectRevert(KeeperDeadlineExpired.selector);
+        exchange.matchOrders(buyId, sellId, 99);
     }
 
     function test_matchOrders_revert_selfMatch() public {
@@ -656,6 +708,32 @@ contract WindmillExchangeTest is Test {
 
         orders = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 10);
         assertEq(orders.length, 0);
+    }
+
+    /// @notice Verifies pagination of orders by pair across consecutive pages and an empty terminal page.
+    function test_ordersByPair_pagination_multiplePages() public {
+        for (uint256 i = 0; i < 15; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+        assertEq(page1.length, 5);
+        assertEq(page1[0], 1);
+        assertEq(page1[4], 5);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 5);
+        assertEq(page2[0], 6);
+        assertEq(page2[4], 10);
+
+        uint256[] memory page3 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 10, 5);
+        assertEq(page3.length, 5);
+        assertEq(page3[0], 11);
+        assertEq(page3[4], 15);
+
+        uint256[] memory emptyPage =
+            exchange.getOrdersByPair(address(tokenA), address(tokenB), 15, 5);
+        assertEq(emptyPage.length, 0);
     }
 
     receive() external payable { }
@@ -854,6 +932,28 @@ contract WindmillExchangeTest is Test {
         assertEq(
             tokenB.balanceOf(address(exchange)), exchangeTokenBBefore, "exchange tokenB unchanged"
         );
+    }
+
+    /// @notice Reverts with KeeperDeadlineExpired when matchOrdersBatch is called past the keeper deadline.
+    function test_matchOrdersBatch_revert_keeperDeadlineExpired() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](1);
+        counterOrderIds[0] = _createSellOrder(bob, 100 ether, price, 0, 0);
+
+        vm.warp(100);
+        vm.expectRevert(KeeperDeadlineExpired.selector);
+        exchange.matchOrdersBatch(buyId, counterOrderIds, 99);
+    }
+
+    /// @notice Reverts with EmptyCounterOrders when matchOrdersBatch is called with an empty counter orders array.
+    function test_matchOrdersBatch_revert_emptyCounterOrders() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256[] memory emptyCounterOrderIds = new uint256[](0);
+
+        vm.expectRevert(EmptyCounterOrders.selector);
+        exchange.matchOrdersBatch(buyId, emptyCounterOrderIds, block.timestamp + 1);
     }
 
     function test_nativeETH_wrapOnDeposit() public {
