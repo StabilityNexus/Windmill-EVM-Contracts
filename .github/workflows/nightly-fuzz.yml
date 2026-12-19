@@ -31,4 +31,6 @@ jobs:
           version: "1.5.1"
           
       - name: Run deep fuzz tests
-        run: forge test --fuzz-runs 10000 --invariant-runs 1000 -vvv
+        run: forge test --fuzz-runs 10000 -vvv
+        env:
+          FOUNDRY_INVARIANT_RUNS: 1000
