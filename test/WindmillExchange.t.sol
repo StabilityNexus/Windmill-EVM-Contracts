@@ -736,6 +736,28 @@ contract WindmillExchangeTest is Test {
         assertEq(emptyPage.length, 0);
     }
 
+    function test_ordersByPair_pagination_cancelBetweenPages() public {
+        for (uint256 i = 0; i < 10; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+
+        vm.prank(alice);
+        exchange.cancelOrder(2);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+
+        bool seen;
+        for (uint256 i = 0; i < page1.length; i++) {
+            if (page1[i] == 10) seen = true;
+        }
+        for (uint256 i = 0; i < page2.length; i++) {
+            if (page2[i] == 10) seen = true;
+        }
+        assertTrue(seen, "order 10 skipped");
+    }
+
     receive() external payable { }
 
     // ----------------------------------------------------

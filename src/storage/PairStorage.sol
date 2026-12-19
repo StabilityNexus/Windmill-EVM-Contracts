@@ -17,20 +17,17 @@ abstract contract PairStorage {
 
     function _removeOrderFromPair(address tokenA, address tokenB, uint256 orderId) internal {
         bytes32 key = pairKeyOf(tokenA, tokenB);
-        uint256 idx = _pairIndex[key][orderId];
-        require(idx != 0, "PairStorage: order not in pair");
+        require(_pairIndex[key][orderId] != 0, "PairStorage: order not in pair");
 
-        uint256[] storage list = _pairOrders[key];
-        uint256 lastIdx = list.length;
-
-        if (idx != lastIdx) {
-            uint256 lastId = list[lastIdx - 1];
-            list[idx - 1] = lastId;
-            _pairIndex[key][lastId] = idx;
-        }
-
-        list.pop();
         delete _pairIndex[key][orderId];
+    }
+
+    function _isOrderInPair(address tokenA, address tokenB, uint256 orderId)
+        internal
+        view
+        returns (bool)
+    {
+        return _pairIndex[pairKeyOf(tokenA, tokenB)][orderId] != 0;
     }
 
     function _getPairOrdersCount(address tokenA, address tokenB) internal view returns (uint256) {
