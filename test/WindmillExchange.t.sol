@@ -26,7 +26,9 @@ import {
     InvalidProtocolFee,
     MismatchedValue,
     NativeEthNotSupported,
-    EthTransferFailed
+    EthTransferFailed,
+    KeeperDeadlineExpired,
+    EmptyCounterOrders
 } from "../src/core/WindmillExchange.sol";
 
 contract MockERC20 {
@@ -497,6 +499,17 @@ contract WindmillExchangeTest is Test {
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
     }
 
+    /// @notice Reverts with KeeperDeadlineExpired when matchOrders is called past the keeper deadline.
+    function test_matchOrders_revert_keeperDeadlineExpired() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, price, 0, 0);
+
+        vm.warp(100);
+        vm.expectRevert(KeeperDeadlineExpired.selector);
+        exchange.matchOrders(buyId, sellId, 99);
+    }
+
     function test_matchOrders_revert_selfMatch() public {
         // Give alice tokenB as well so she can create both sides
         tokenB.mint(alice, 100 ether);
@@ -685,6 +698,32 @@ contract WindmillExchangeTest is Test {
         assertEq(orders.length, 0);
     }
 
+    /// @notice Verifies pagination of orders by pair across consecutive pages and an empty terminal page.
+    function test_ordersByPair_pagination_multiplePages() public {
+        for (uint256 i = 0; i < 15; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+        assertEq(page1.length, 5);
+        assertEq(page1[0], 1);
+        assertEq(page1[4], 5);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 5);
+        assertEq(page2[0], 6);
+        assertEq(page2[4], 10);
+
+        uint256[] memory page3 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 10, 5);
+        assertEq(page3.length, 5);
+        assertEq(page3[0], 11);
+        assertEq(page3[4], 15);
+
+        uint256[] memory emptyPage =
+            exchange.getOrdersByPair(address(tokenA), address(tokenB), 15, 5);
+        assertEq(emptyPage.length, 0);
+    }
+
     receive() external payable { }
 
     // ----------------------------------------------------
@@ -844,6 +883,28 @@ contract WindmillExchangeTest is Test {
 
         assertTrue(exchange.getOrder(buyId).active, "the whole batch must roll back");
         assertEq(exchange.getOrder(buyId).remainingIn, 200 ether);
+    }
+
+    /// @notice Reverts with KeeperDeadlineExpired when matchOrdersBatch is called past the keeper deadline.
+    function test_matchOrdersBatch_revert_keeperDeadlineExpired() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](1);
+        counterOrderIds[0] = _createSellOrder(bob, 100 ether, price, 0, 0);
+
+        vm.warp(100);
+        vm.expectRevert(KeeperDeadlineExpired.selector);
+        exchange.matchOrdersBatch(buyId, counterOrderIds, 99);
+    }
+
+    /// @notice Reverts with EmptyCounterOrders when matchOrdersBatch is called with an empty counter orders array.
+    function test_matchOrdersBatch_revert_emptyCounterOrders() public {
+        uint256 price = RAY;
+        uint256 buyId = _createBuyOrder(alice, 100 ether, price, 0, 0);
+        uint256[] memory emptyCounterOrderIds = new uint256[](0);
+
+        vm.expectRevert(EmptyCounterOrders.selector);
+        exchange.matchOrdersBatch(buyId, emptyCounterOrderIds, block.timestamp + 1);
     }
 
     function test_nativeETH_wrapOnDeposit() public {
