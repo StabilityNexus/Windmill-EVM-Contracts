@@ -33,6 +33,8 @@ error InvalidProtocolFee();
 error MismatchedValue();
 error NativeEthNotSupported();
 error EthTransferFailed();
+error KeeperDeadlineExpired();
+error EmptyCounterOrders();
 
 interface IWETH {
     function deposit() external payable;
@@ -197,7 +199,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         nonReentrant
         whenNotPaused
     {
-        require(block.timestamp <= deadline, "Keeper deadline expired");
+        if (block.timestamp > deadline) revert KeeperDeadlineExpired();
         Order memory buy = _getOrderMem(buyOrderId);
         Order memory sell = _getOrderMem(sellOrderId);
 
@@ -253,9 +255,9 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         nonReentrant
         whenNotPaused
     {
-        require(block.timestamp <= deadline, "Keeper deadline expired");
+        if (block.timestamp > deadline) revert KeeperDeadlineExpired();
         uint256 len = counterOrderIds.length;
-        require(len > 0, "Empty counter orders");
+        if (len == 0) revert EmptyCounterOrders();
 
         // The primary order is loaded from storage once for the whole batch.  Its mutable
         // fields (`remainingIn`, `active`) are carried in memory across iterations and
@@ -371,8 +373,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         if (limit > MAX_PAGE_SIZE) {
             limit = MAX_PAGE_SIZE;
         }
-        uint256[] memory all = _getOrdersByPair(tokenA, tokenB);
-        uint256 total = all.length;
+        uint256 total = _getPairOrdersCount(tokenA, tokenB);
 
         if (cursor >= total) {
             return new uint256[](0);
@@ -384,7 +385,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         uint256[] memory result = new uint256[](size);
 
         for (uint256 i; i < size; i++) {
-            result[i] = all[cursor + i];
+            result[i] = _getPairOrderIdAt(tokenA, tokenB, cursor + i);
         }
 
         return result;
