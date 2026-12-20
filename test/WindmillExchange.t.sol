@@ -342,6 +342,31 @@ contract WindmillExchangeTest is Test {
         );
     }
 
+    function test_cancelOrder_updatesPairIndex() public {
+        uint256 first = _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        uint256 middle = _createBuyOrder(alice, 20 ether, RAY, 0, 0);
+        uint256 last = _createBuyOrder(alice, 30 ether, RAY, 0, 0);
+
+        // Cancelling the middle order moves the last order into its position.
+        vm.prank(alice);
+        exchange.cancelOrder(middle);
+
+        uint256[] memory orders = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 10);
+
+        assertEq(orders.length, 2);
+        assertEq(orders[0], first);
+        assertEq(orders[1], last);
+
+        // Cancelling the moved order exercises its updated pair index.
+        vm.prank(alice);
+        exchange.cancelOrder(last);
+
+        orders = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 10);
+
+        assertEq(orders.length, 1);
+        assertEq(orders[0], first);
+    }
+
     function test_cancelOrder_revert_notMaker() public {
         uint256 id = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
         vm.prank(bob);
