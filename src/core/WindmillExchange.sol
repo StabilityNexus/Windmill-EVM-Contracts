@@ -265,7 +265,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         Order memory order = _getOrderMem(orderId);
         bool primaryIsBuy = order.isBuy;
 
-        for (uint256 i = 0; i < len; i++) {
+        for (uint256 i = 0; i < len && order.active; i++) {
             uint256 counterOrderId = counterOrderIds[i];
 
             Order memory counterOrder = _getOrderMem(counterOrderId);

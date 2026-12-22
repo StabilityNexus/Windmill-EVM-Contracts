@@ -1080,9 +1080,8 @@ contract WindmillExchangeTest is Test {
         exchange.matchOrdersBatch(sellId, counterOrderIds, block.timestamp + 1);
     }
 
-    /// @notice A primary that fills before the batch is exhausted still rejects the whole
-    /// batch, because the in-memory copy is marked inactive exactly like the stored one.
-    function test_matchOrdersBatch_revert_primaryFilledBeforeBatchEnds() public {
+    /// @notice A filled primary stops the batch and leaves surplus counterorders untouched.
+    function test_matchOrdersBatch_stopsWhenPrimaryFilled() public {
         uint256 price = RAY;
         uint256 buyId = _createBuyOrder(alice, 200 ether, price, 0, 0);
 
@@ -1091,11 +1090,20 @@ contract WindmillExchangeTest is Test {
         counterOrderIds[1] = _createSellOrder(bob, 100 ether, price, 0, 0);
         counterOrderIds[2] = _createSellOrder(bob, 100 ether, price, 0, 0);
 
-        vm.expectRevert(OrderInactive.selector);
+        uint256 aliceTokenBBefore = tokenB.balanceOf(alice);
+        uint256 bobTokenABefore = tokenA.balanceOf(bob);
+        uint256 keeperTokenABefore = tokenA.balanceOf(address(this));
+
         exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp + 1);
 
-        assertTrue(exchange.getOrder(buyId).active, "the whole batch must roll back");
-        assertEq(exchange.getOrder(buyId).remainingIn, 200 ether);
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(counterOrderIds[0]).active);
+        assertFalse(exchange.getOrder(counterOrderIds[1]).active);
+        assertTrue(exchange.getOrder(counterOrderIds[2]).active);
+        assertEq(exchange.getOrder(counterOrderIds[2]).remainingIn, 100 ether);
+        assertEq(tokenB.balanceOf(alice) - aliceTokenBBefore, 200 ether);
+        assertEq(tokenA.balanceOf(bob) - bobTokenABefore, 200 ether - 0.2 ether);
+        assertEq(tokenA.balanceOf(address(this)) - keeperTokenABefore, 0.2 ether);
     }
 
     /// @notice A batch that encounters a missing counter order reverts with OrderNotFound
