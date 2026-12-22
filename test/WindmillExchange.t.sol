@@ -6,6 +6,7 @@ import { WindmillExchange } from "../src/core/WindmillExchange.sol";
 import { IWindmillExchange } from "../src/interfaces/IWindmillExchange.sol";
 import { MockERC20 as DecimalMockERC20 } from "../src/mocks/MockERC20.sol";
 import { Order } from "../src/types/OrderTypes.sol";
+import { MathUtils } from "../src/libraries/MathUtils.sol";
 import {
     ZeroAddress,
     SameToken,
@@ -143,6 +144,9 @@ contract RejectETHReceiver {
 
 contract WindmillExchangeTest is Test {
     uint256 internal constant RAY = 1e27;
+    /// @dev 2^229 * RAY is a multiple of 2^256, so its low 256 bits are zero. A comparison of
+    ///      truncated products would say the buyer can't afford the sell and take the wrong branch.
+    uint256 private constant HUGE_BUY = 2 ** 229;
 
     WindmillExchange internal exchange;
     MockERC20 internal tokenA;
@@ -615,7 +619,7 @@ contract WindmillExchangeTest is Test {
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
     }
 
-    // matchOrders — settlement price direction (#33)
+    // matchOrders — settlement price direction
     //
     // A price is tokenA (what the buyer pays) per tokenB (what the buyer gets), scaled by RAY.
     // A buy price is the most the buyer will pay; a sell price is the least the seller accepts.
@@ -653,6 +657,91 @@ contract WindmillExchangeTest is Test {
         assertGe(received, 200 ether, "buyer paid more than her own price");
         assertApproxEqRel(received, 400 ether, 1e9);
         assertFalse(exchange.getOrder(buyId).active, "buy order should be fully filled");
+    }
+
+    /// @dev Reference 512-bit product built from 128-bit limbs, used to check `MathUtils.mulGte`.
+    function _mul512Reference(uint256 a, uint256 b) private pure returns (uint256 hi, uint256 lo) {
+        unchecked {
+            uint256 a0 = a & type(uint128).max;
+            uint256 a1 = a >> 128;
+            uint256 b0 = b & type(uint128).max;
+            uint256 b1 = b >> 128;
+            uint256 low = a0 * b0;
+            uint256 cross = a0 * b1;
+            uint256 cross2 = a1 * b0;
+            uint256 mid = cross + cross2;
+            uint256 midCarry = mid < cross ? 1 : 0;
+            lo = low + (mid << 128);
+            uint256 loCarry = lo < low ? 1 : 0;
+            hi = a1 * b1 + (mid >> 128) + (midCarry << 128) + loCarry;
+        }
+    }
+
+    /// @dev `mulGte` must agree with a full 512-bit comparison for any inputs.
+    function testFuzz_mulGte_matchesFullProductComparison(
+        uint256 a,
+        uint256 b,
+        uint256 c,
+        uint256 d
+    ) public pure {
+        (uint256 hi1, uint256 lo1) = _mul512Reference(a, b);
+        (uint256 hi2, uint256 lo2) = _mul512Reference(c, d);
+        bool expected = hi1 > hi2 || (hi1 == hi2 && lo1 >= lo2);
+        assertEq(MathUtils.mulGte(a, b, c, d), expected);
+    }
+
+    /// @dev `mulGte` at zero, at the maximum, with equal products, and with equal high words.
+    function test_mulGte_edgeCases() public pure {
+        uint256 max = type(uint256).max;
+        assertTrue(MathUtils.mulGte(0, 0, 0, 0));
+        assertTrue(MathUtils.mulGte(max, max, max, max));
+        assertFalse(MathUtils.mulGte(max, max - 1, max, max));
+        assertTrue(MathUtils.mulGte(max, max, max, max - 1));
+        assertTrue(MathUtils.mulGte(3, 7, 7, 3));
+        assertTrue(MathUtils.mulGte(max, 1, 2 ** 128, 2 ** 128 - 1));
+        assertFalse(MathUtils.mulGte(max, 1, 2 ** 128, 2 ** 128));
+        assertTrue(MathUtils.mulGte(2 ** 128, 2 ** 128 + 1, 2 ** 128, 2 ** 128));
+        assertFalse(MathUtils.mulGte(2 ** 128, 2 ** 128, 2 ** 128, 2 ** 128 + 1));
+    }
+
+    function _hugeBuyTinyPriceOrders() private returns (uint256 buyId, uint256 sellId) {
+        uint256 price = 1e9;
+        tokenA.mint(alice, HUGE_BUY);
+        buyId = _createBuyOrder(alice, HUGE_BUY, price, 0, 0);
+        sellId = _createSellOrder(bob, 1 ether, price, 0, 0);
+    }
+
+    function _assertHugeBuyTinyPriceSettled(
+        uint256 buyId,
+        uint256 sellId,
+        uint256 aliceBBefore,
+        uint256 bobABefore
+    ) private view {
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 1 ether, "buyer got the whole sell");
+        assertEq(exchange.getOrder(buyId).remainingIn, HUGE_BUY - 1, "buyer paid 1 unit");
+        assertEq(tokenA.balanceOf(bob) - bobABefore, 1, "seller got the 1 unit payment");
+        assertFalse(exchange.getOrder(sellId).active, "sell order should be fully filled");
+    }
+
+    /// @dev A huge buy at a tiny price could afford more tokenB than fits in uint256. The fill is
+    ///      capped at the sell amount first, so 1e18 B for 1 A settles in `matchOrders`.
+    function test_matchOrders_hugeBuyAtTinyPriceCapsAtSellAmount() public {
+        (uint256 buyId, uint256 sellId) = _hugeBuyTinyPriceOrders();
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+        _assertHugeBuyTinyPriceSettled(buyId, sellId, aliceBBefore, bobABefore);
+    }
+
+    /// @dev Same as the single match test, through `matchOrdersBatch`.
+    function test_matchOrdersBatch_hugeBuyAtTinyPriceCapsAtSellAmount() public {
+        (uint256 buyId, uint256 sellId) = _hugeBuyTinyPriceOrders();
+        uint256[] memory counterOrderIds = new uint256[](1);
+        counterOrderIds[0] = sellId;
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp);
+        _assertHugeBuyTinyPriceSettled(buyId, sellId, aliceBBefore, bobABefore);
     }
 
     /// @dev At 2 A per B, 100 A buys exactly 50 B and both orders fill.
