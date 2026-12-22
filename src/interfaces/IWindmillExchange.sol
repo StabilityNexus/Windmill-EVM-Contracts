@@ -63,10 +63,24 @@ interface IWindmillExchange {
 
     function getOrder(uint256 orderId) external view returns (Order memory);
 
+    /// @notice Returns the open order ids of a pair found in the slots `[cursor, cursor + limit)`.
+    /// @dev Every order keeps the slot it was created in. Cancelled and filled orders are skipped but
+    ///      their slot stays, so `cursor` counts slots, not open orders. A page can be short or empty
+    ///      while later pages still hold open orders. To read the whole pair, advance `cursor` by the
+    ///      requested `limit` (not by the returned length) until `cursor >= totalOrders()`, which is
+    ///      never lower than the number of slots in a pair.
+    /// @param tokenA One token of the pair, in either order.
+    /// @param tokenB The other token of the pair.
+    /// @param cursor First slot to read, starting at 0.
+    /// @param limit Number of slots to read. Values above 500 are read as 500, so do not advance
+    ///        `cursor` by more than 500.
+    /// @return Ids of the open orders in the page, oldest first.
     function getOrdersByPair(address tokenA, address tokenB, uint256 cursor, uint256 limit)
         external
         view
         returns (uint256[] memory);
 
+    /// @notice Returns the number of orders ever created, across all pairs.
+    /// @dev Includes cancelled and filled orders, so it never decreases.
     function totalOrders() external view returns (uint256);
 }

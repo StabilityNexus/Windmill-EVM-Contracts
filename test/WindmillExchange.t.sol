@@ -934,6 +934,54 @@ contract WindmillExchangeTest is Test {
         assertTrue(seen, "order 10 skipped");
     }
 
+    /// @notice An order filled between two page reads must not move a later order out of view.
+    function test_ordersByPair_pagination_fillBetweenPages() public {
+        for (uint256 i = 0; i < 10; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+        assertEq(page1.length, 5);
+
+        uint256 sellId = _createSellOrder(bob, 10 ether, RAY, 0, 0);
+        exchange.matchOrders(2, sellId, block.timestamp);
+        assertFalse(exchange.getOrder(2).active);
+        assertFalse(exchange.getOrder(sellId).active);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 5);
+        for (uint256 i = 0; i < page2.length; i++) {
+            assertEq(page2[i], i + 6);
+        }
+    }
+
+    /// @notice A page whose orders are all closed is empty, but later pages still return open orders.
+    function test_ordersByPair_pagination_emptyIntermediatePage() public {
+        for (uint256 i = 0; i < 15; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+        for (uint256 id = 6; id <= 10; id++) {
+            vm.prank(alice);
+            exchange.cancelOrder(id);
+        }
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 0);
+
+        // Paging by `limit` up to `totalOrders()` finds every open order.
+        uint256 total = exchange.totalOrders();
+        uint256 found;
+        for (uint256 cursor = 0; cursor < total; cursor += 5) {
+            uint256[] memory page =
+                exchange.getOrdersByPair(address(tokenA), address(tokenB), cursor, 5);
+            for (uint256 i = 0; i < page.length; i++) {
+                assertEq(page[i], found < 5 ? found + 1 : found + 6);
+                found++;
+            }
+        }
+        assertEq(found, 10);
+    }
+
     receive() external payable { }
 
     // ----------------------------------------------------

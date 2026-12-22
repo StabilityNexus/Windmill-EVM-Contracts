@@ -103,6 +103,27 @@ flowchart LR
     K -.->|scan OrderCreated events| X
 ```
 
+### Reading a pair's orders
+
+`getOrdersByPair(tokenA, tokenB, cursor, limit)` reads `limit` slots starting at `cursor` and returns the ids of the orders that are still open.
+
+- **Cursor**: each order keeps the slot it was created in, so `cursor` counts slots, not open orders.
+- **Count**: cancelled and filled orders are skipped, so a page can be short or empty while later pages still hold open orders. Do not stop at a short page.
+- **Page size**: `limit` is capped at 500 slots.
+
+```js
+const limit = 500;
+const total = Number(await exchange.totalOrders());
+const ids = [];
+for (let cursor = 0; cursor < total; cursor += limit) {
+  ids.push(...(await exchange.getOrdersByPair(tokenA, tokenB, cursor, limit)));
+}
+```
+
+`totalOrders()` counts orders across all pairs, so it is a safe upper bound for any single pair.
+
+**Storage trade-off**: slots of closed orders are never reclaimed, so a pair's list grows by one slot per order created. Creating, cancelling and matching orders do not loop over the list, so their cost does not grow with it. Reading a full pair does take more calls as its history grows.
+
 ---
 
 ## 🛠️ Tech Stack

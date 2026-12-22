@@ -392,6 +392,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             }
         }
 
+        // Drop the unused tail left by skipped orders.
         assembly {
             mstore(result, found)
         }
