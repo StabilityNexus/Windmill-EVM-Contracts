@@ -90,15 +90,15 @@ npm start
 ### 1. Submit Buy Order (`http://localhost:3000`)
 * **Wallet**: Account 1
 * **Type**: `Buy Order`
-* **Token In**: `WETH` | **Token Out**: `USDC`
-* **Amount**: `1` | **Start Price**: `3000` | **Slope**: `0`
+* **Token In**: `USDC` | **Token Out**: `WETH`
+* **Amount**: `3000` | **Start Price**: `3000` | **Slope**: `0`
 * Click **Place Order** -> Confirm Approval & Tx in MetaMask.
 
 ### 2. Submit Sell Order (`http://localhost:3001`)
 * **Wallet**: Account 2
 * **Type**: `Sell Order`
-* **Token In**: `USDC` | **Token Out**: `WETH`
-* **Amount**: `3000` | **Start Price**: `3000` | **Slope**: `0`
+* **Token In**: `WETH` | **Token Out**: `USDC`
+* **Amount**: `1` | **Start Price**: `3000` | **Slope**: `0`
 * Click **Place Order** -> Confirm Approval & Tx in MetaMask.
 
 ### 3. Automatic Matching

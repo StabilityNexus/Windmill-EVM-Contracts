@@ -48,9 +48,6 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     address public treasury;
     uint256 public protocolFeeBps;
 
-    event Paused(address indexed by);
-    event Unpaused(address indexed by);
-
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
         _;
@@ -69,12 +66,14 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
 
     receive() external payable { }
 
-    function pause() external onlyOwner {
+    /// @inheritdoc IWindmillExchange
+    function pause() external override onlyOwner {
         paused = true;
         emit Paused(msg.sender);
     }
 
-    function unpause() external onlyOwner {
+    /// @inheritdoc IWindmillExchange
+    function unpause() external override onlyOwner {
         paused = false;
         emit Unpaused(msg.sender);
     }
@@ -112,25 +111,6 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         }
         TokenTransfer.safeTransfer(token, to, amount);
     }
-
-    event OrderCreated(
-        uint256 indexed orderId,
-        address indexed maker,
-        address indexed tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        bool isBuy
-    );
-    event OrderCancelled(uint256 indexed orderId, address indexed maker, uint256 refund);
-    event OrderMatched(
-        uint256 indexed buyOrderId,
-        uint256 indexed sellOrderId,
-        address indexed keeper,
-        uint256 settlementPrice,
-        uint256 executedQuantity
-    );
-    event OrderFilled(uint256 indexed orderId);
-    event OrderPartiallyFilled(uint256 indexed orderId, uint256 remainingIn);
 
     uint256 private constant MAX_LIFETIME = 315_360_000;
     uint256 private constant MAX_PAGE_SIZE = 500;
@@ -440,19 +420,21 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         settlementPrice = PriceCurve.settlementPrice(buy, sell, ts);
         if (settlementPrice == 0) revert ZeroSettlementPrice();
 
+        // Prices are buy.tokenIn paid per unit of sell.tokenIn received, scaled by RAY. This is
+        // the direction `isMatchable` uses: a buy price is the most the buyer will pay and a
+        // sell price is the least the seller accepts.
         uint256 buyerAffordableQuantity =
-            MathUtils.mulDiv(buy.remainingIn, settlementPrice, MathUtils.RAY);
+            MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, settlementPrice);
         executedQuantity =
             buyerAffordableQuantity < sell.remainingIn ? buyerAffordableQuantity : sell.remainingIn;
 
-        // Compute payment from asset
-        notionalAmount = MathUtils.mulDiv(executedQuantity, MathUtils.RAY, settlementPrice);
-
-        // Recompute asset from floored payment to ensure consistency
-        executedQuantity = MathUtils.mulDiv(notionalAmount, settlementPrice, MathUtils.RAY);
-
-        // If rounding removed the asset amount, the trade is invalid
-        if (executedQuantity == 0) revert ZeroAmount();
+        // Reject dust, then round payment up once. The affordable quantity was rounded
+        // down, so even the ceiling fits the buyer's remaining balance.
+        notionalAmount = MathUtils.mulDiv(executedQuantity, settlementPrice, MathUtils.RAY);
+        if (notionalAmount == 0) revert ZeroAmount();
+        if (mulmod(executedQuantity, settlementPrice, MathUtils.RAY) != 0) {
+            ++notionalAmount;
+        }
 
         buyFilled = (buy.remainingIn - notionalAmount) == 0;
         sellFilled = (sell.remainingIn - executedQuantity) == 0;

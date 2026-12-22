@@ -48,9 +48,9 @@ Use these exact values when filling out the form on `http://localhost:3000/dashb
 | Input Field Name | Browser 1 (Buyer Client — `:3000`) | Browser 2 (Seller Client — `:3001`) | Purpose / Notes |
 | :--- | :--- | :--- | :--- |
 | **Order Type** | Click **`Buy Order`** | Click **`Sell Order`** | Opposite directions to allow matching |
-| **Token In** | `WETH` | `USDC` | Token deposited by trader |
-| **Token Out** | `USDC` | `WETH` | Token requested in return |
-| **Amount** | `1` | `3000` | Trader 1 buys 1 WETH; Trader 2 offers 3000 USDC |
+| **Token In** | `USDC` | `WETH` | Token deposited by trader |
+| **Token Out** | `WETH` | `USDC` | Token requested in return |
+| **Amount** | `3000` | `1` | Trader 1 pays 3000 USDC for 1 WETH; Trader 2 sells 1 WETH |
 | **Start Price** | `3000` | `3000` | Matching price floor ($3000/WETH) |
 | **Slope (per sec)** | `0` | `0` | `0` = Fixed price limit order |
 | **Min Price** | `0` | `0` | `0` = No floor limit |
@@ -64,9 +64,9 @@ Use these exact values when filling out the form on `http://localhost:3000/dashb
 | Input Field Name | Browser 1 (Buyer Client — `:3000`) | Browser 2 (Seller Client — `:3001`) | Purpose / Notes |
 | :--- | :--- | :--- | :--- |
 | **Order Type** | Click **`Buy Order`** | Click **`Sell Order`** | Dynamic auction match test |
-| **Token In** | `WETH` | `USDC` | Deposit asset |
-| **Token Out** | `USDC` | `WETH` | Target asset |
-| **Amount** | `1` | `3000` | Unit test size |
+| **Token In** | `USDC` | `WETH` | Deposit asset |
+| **Token Out** | `WETH` | `USDC` | Target asset |
+| **Amount** | `3000` | `1` | Unit test size |
 | **Start Price** | `3200` | `2800` | Buy starts high ($3200), Sell starts low ($2800) |
 | **Slope (per sec)** | `-0.2` | `0.1` | Buy price decays down; Sell price ticks up |
 | **Min Price** | `2500` | `2000` | Safety bound floor |
@@ -120,14 +120,14 @@ npm start
 
 1. **In Browser 1 (`http://localhost:3000/dashboard`)**:
    - Order Type: `Buy Order`
-   - Token In: `WETH` | Token Out: `USDC`
-   - Amount: `1` | Start Price: `3000` | Slope: `0`
+   - Token In: `USDC` | Token Out: `WETH`
+   - Amount: `3000` | Start Price: `3000` | Slope: `0`
    - Click **Place Order** -> Approve ERC-20 (if prompted) -> Confirm Tx in MetaMask.
 
 2. **In Browser 2 (`http://localhost:3001/dashboard`)**:
    - Order Type: `Sell Order`
-   - Token In: `USDC` | Token Out: `WETH`
-   - Amount: `3000` | Start Price: `3000` | Slope: `0`
+   - Token In: `WETH` | Token Out: `USDC`
+   - Amount: `1` | Start Price: `3000` | Slope: `0`
    - Click **Place Order** -> Approve ERC-20 -> Confirm Tx in MetaMask.
 1. Within **15–30 seconds**, the **Keeper Bot** running in Terminal 3 will detect that Buy Order #1 and Sell Order #2 overlap in price.
 2. The Keeper executes `matchOrders(buyOrderId, sellOrderId, deadline)` on the `WindmillExchange` contract.
