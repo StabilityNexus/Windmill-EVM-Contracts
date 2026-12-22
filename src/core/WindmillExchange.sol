@@ -448,14 +448,13 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         executedQuantity =
             buyerAffordableQuantity < sell.remainingIn ? buyerAffordableQuantity : sell.remainingIn;
 
-        // Compute payment from asset
+        // Reject dust, then round payment up once. The affordable quantity was rounded
+        // down, so even the ceiling fits the buyer's remaining balance.
         notionalAmount = MathUtils.mulDiv(executedQuantity, settlementPrice, MathUtils.RAY);
-
-        // Recompute asset from floored payment to ensure consistency
-        executedQuantity = MathUtils.mulDiv(notionalAmount, MathUtils.RAY, settlementPrice);
-
-        // If rounding removed the asset amount, the trade is invalid
-        if (executedQuantity == 0) revert ZeroAmount();
+        if (notionalAmount == 0) revert ZeroAmount();
+        if (mulmod(executedQuantity, settlementPrice, MathUtils.RAY) != 0) {
+            ++notionalAmount;
+        }
 
         buyFilled = (buy.remainingIn - notionalAmount) == 0;
         sellFilled = (sell.remainingIn - executedQuantity) == 0;
