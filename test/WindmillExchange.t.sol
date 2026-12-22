@@ -350,7 +350,7 @@ contract WindmillExchangeTest is Test {
         uint256 middle = _createBuyOrder(alice, 20 ether, RAY, 0, 0);
         uint256 last = _createBuyOrder(alice, 30 ether, RAY, 0, 0);
 
-        // Cancelling the middle order moves the last order into its position.
+        // Cancelling the middle order leaves the last order in its own slot.
         vm.prank(alice);
         exchange.cancelOrder(middle);
 
@@ -360,7 +360,7 @@ contract WindmillExchangeTest is Test {
         assertEq(orders[0], first);
         assertEq(orders[1], last);
 
-        // Cancelling the moved order exercises its updated pair index.
+        // The last order's pair index is still valid, so it can be cancelled too.
         vm.prank(alice);
         exchange.cancelOrder(last);
 
