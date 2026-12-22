@@ -874,6 +874,22 @@ contract WindmillExchangeTest is Test {
         assertEq(tokenA.balanceOf(bob) - bobABefore, paid - paid / 1000, "seller got the payment");
         assertGe(paid * RAY, bought * askPrice, "seller got less than its own price");
         assertLt(paid * RAY, bought * bidPrice + RAY, "buyer paid more than its own price");
+
+        _assertFillAndPayment(buyAmount, sellAmount, (askPrice + bidPrice) / 2, bought, paid);
+    }
+
+    /// @dev The fill is all the buyer can afford at the settlement price, capped at the sell
+    ///      amount, and the payment is that fill rounded up once.
+    function _assertFillAndPayment(
+        uint256 buyAmount,
+        uint256 sellAmount,
+        uint256 settled,
+        uint256 bought,
+        uint256 paid
+    ) private pure {
+        uint256 canAfford = buyAmount * RAY / settled;
+        assertEq(bought, canAfford < sellAmount ? canAfford : sellAmount, "fill size");
+        assertEq(paid, (bought * settled + RAY - 1) / RAY, "payment rounded up once");
     }
 
     function test_currentPrice_flatOrder_returnsStartPrice() public {

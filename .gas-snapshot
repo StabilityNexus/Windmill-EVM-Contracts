@@ -8,7 +8,7 @@ DeployWindmillTest:test_resolveWethAddress_revertsWhenAddressHasNoCode() (gas: 1
 DeployWindmillTest:test_resolveWethAddress_revertsWhenMissingOnAllNonMainnetNetworks() (gas: 35966)
 DeployWindmillTest:test_resolveWethAddress_usesDefaultOnMainnetWhenDeployed() (gas: 9660)
 WindmillExchangeTest:testFuzz_escrow(uint96) (runs: 512, μ: 331319, ~: 331319)
-WindmillExchangeTest:testFuzz_matchOrders_eachMakerGetsItsOwnPrice(uint96,uint96,uint128,uint128) (runs: 512, μ: 658808, ~: 657322)
+WindmillExchangeTest:testFuzz_matchOrders_eachMakerGetsItsOwnPrice(uint96,uint96,uint128,uint128) (runs: 512, μ: 659350, ~: 658302)
 WindmillExchangeTest:testFuzz_mulGte_matchesFullProductComparison(uint256,uint256,uint256,uint256) (runs: 512, μ: 1648, ~: 1677)
 WindmillExchangeTest:test_cancelOrder_allowedDuringPause() (gas: 275937)
 WindmillExchangeTest:test_cancelOrder_revert_alreadyInactive() (gas: 269736)
