@@ -212,6 +212,7 @@ forge fmt --check      # check without writing (used in CI)
 ## 🔧 Deployment
 
 > Make sure your `.env` is configured before deploying. See `.env.example` and [Deployments.md](Deployments.md).
+> `WETH_ADDRESS` is required in `.env` on every network except Ethereum Mainnet (`chainId == 1`).
 
 ```bash
 # Fork-test / local deployment with Anvil
