@@ -50,6 +50,26 @@ library MathUtils {
         }
     }
 
+    /// @notice Returns whether `a * b >= c * d`, comparing the full 512-bit products.
+    /// @param a First factor of the left product.
+    /// @param b Second factor of the left product.
+    /// @param c First factor of the right product.
+    /// @param d Second factor of the right product.
+    /// @return True when the left product is at least the right product.
+    function mulGte(uint256 a, uint256 b, uint256 c, uint256 d) internal pure returns (bool) {
+        (uint256 hi1, uint256 lo1) = _mul512(a, b);
+        (uint256 hi2, uint256 lo2) = _mul512(c, d);
+        return hi1 > hi2 || (hi1 == hi2 && lo1 >= lo2);
+    }
+
+    function _mul512(uint256 a, uint256 b) private pure returns (uint256 hi, uint256 lo) {
+        assembly {
+            let mm := mulmod(a, b, not(0))
+            lo := mul(a, b)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+    }
+
     // Overflow-safe midpoint calculation:
     // equivalent to (a + b) / 2
     function midpoint(uint256 a, uint256 b) internal pure returns (uint256) {

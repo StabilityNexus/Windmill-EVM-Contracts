@@ -112,6 +112,37 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         TokenTransfer.safeTransfer(token, to, amount);
     }
 
+    uint256 private constant DUST_ETH_CALL_GAS = 10_000;
+    uint256 private constant DUST_WETH_FALLBACK_RESERVE = 150_000;
+
+    function _safeRefundDust(address token, address to, uint256 amount) private {
+        if (amount == 0) return;
+        if (token == WETH) {
+            if (gasleft() > DUST_ETH_CALL_GAS + DUST_WETH_FALLBACK_RESERVE) {
+                if (
+                    address(this).balance < amount
+                        && IERC20(WETH).balanceOf(address(this)) >= amount
+                ) {
+                    IWETH(WETH).withdraw(amount);
+                }
+                if (address(this).balance >= amount) {
+                    bool success;
+                    assembly {
+                        // Use assembly with zero output buffer so oversized returndata is not copied.
+                        success := call(DUST_ETH_CALL_GAS, to, amount, 0, 0, 0, 0)
+                    }
+                    if (success) return;
+                    // Re-wrap if the maker rejects native ETH so WETH escrow stays solvent.
+                    IWETH(WETH).deposit{ value: amount }();
+                }
+            } else if (
+                IERC20(WETH).balanceOf(address(this)) < amount && address(this).balance >= amount
+            ) {
+                IWETH(WETH).deposit{ value: amount }();
+            }
+        }
+        TokenTransfer.safeTransfer(token, to, amount);
+    }
     uint256 private constant MAX_LIFETIME = 315_360_000;
     uint256 private constant MAX_PAGE_SIZE = 500;
     uint256 private constant SLOPE_ABS_LIMIT = type(uint128).max / MAX_LIFETIME;
@@ -205,28 +236,23 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
 
         _validateMatch(buy, sell, block.timestamp);
 
-        (
-            uint256 settlementPrice,
-            uint256 executedQuantity,
-            uint256 notionalAmount,
-            bool buyFilled,
-            bool sellFilled
-        ) = _computeSettlement(buy, sell, block.timestamp);
+        Settlement memory s = _computeSettlement(buy, sell, block.timestamp);
 
-        uint256 newBuyRemaining = buy.remainingIn - notionalAmount;
-        uint256 newSellRemaining = sell.remainingIn - executedQuantity;
+        uint256 newBuyRemaining = buy.remainingIn - s.notionalAmount - s.buyDustRefund;
+        uint256 newSellRemaining = sell.remainingIn - s.executedQuantity;
 
         // Effects
-        if (buyFilled) {
+        if (s.buyFilled) {
             _deactivateOrder(buyOrderId);
             _removeOrderFromPair(buy.tokenIn, buy.tokenOut, buyOrderId);
+            if (s.buyDustRefund > 0) _updateRemainingIn(buyOrderId, 0);
             emit OrderFilled(buyOrderId);
         } else {
             _updateRemainingIn(buyOrderId, newBuyRemaining);
             emit OrderPartiallyFilled(buyOrderId, newBuyRemaining);
         }
 
-        if (sellFilled) {
+        if (s.sellFilled) {
             _deactivateOrder(sellOrderId);
             _removeOrderFromPair(sell.tokenIn, sell.tokenOut, sellOrderId);
             emit OrderFilled(sellOrderId);
@@ -236,17 +262,9 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         }
 
         // Interactions
-        uint256 keeperFee = notionalAmount / 1000; // 0.1%
-        uint256 protocolFee = (notionalAmount * protocolFeeBps) / 10000;
+        _transferSettlement(buy, sell, s);
 
-        _safeTransferTokenOrETH(sell.tokenIn, buy.maker, executedQuantity);
-        _safeTransferTokenOrETH(buy.tokenIn, sell.maker, notionalAmount - keeperFee - protocolFee);
-        _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
-        if (protocolFee > 0 && treasury != address(0)) {
-            _safeTransferTokenOrETH(buy.tokenIn, treasury, protocolFee);
-        }
-
-        emit OrderMatched(buyOrderId, sellOrderId, msg.sender, settlementPrice, executedQuantity);
+        emit OrderMatched(buyOrderId, sellOrderId, msg.sender, s.price, s.executedQuantity);
     }
 
     function matchOrdersBatch(uint256 orderId, uint256[] calldata counterOrderIds, uint256 deadline)
@@ -290,24 +308,20 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
 
             _validateMatch(buy, sell, block.timestamp);
 
-            (
-                uint256 settlementPrice,
-                uint256 executedQuantity,
-                uint256 notionalAmount,
-                bool buyFilled,
-                bool sellFilled
-            ) = _computeSettlement(buy, sell, block.timestamp);
+            Settlement memory s = _computeSettlement(buy, sell, block.timestamp);
 
-            uint256 newBuyRemaining = buy.remainingIn - notionalAmount;
-            uint256 newSellRemaining = sell.remainingIn - executedQuantity;
+            uint256 newBuyRemaining = buy.remainingIn - s.notionalAmount - s.buyDustRefund;
+            uint256 newSellRemaining = sell.remainingIn - s.executedQuantity;
 
             // Effects.  `buy` and `sell` are memory references: one of them aliases the
             // primary `order`, so updating them here keeps the primary's in-memory copy
             // authoritative for the next iteration without touching storage.
-            if (buyFilled) {
+            if (s.buyFilled) {
                 _deactivateOrder(buyOrderId);
                 _removeOrderFromPair(buy.tokenIn, buy.tokenOut, buyOrderId);
+                if (s.buyDustRefund > 0) _updateRemainingIn(buyOrderId, 0);
                 buy.active = false;
+                buy.remainingIn = 0;
                 emit OrderFilled(buyOrderId);
             } else {
                 if (!primaryIsBuy) _updateRemainingIn(buyOrderId, newBuyRemaining);
@@ -315,10 +329,11 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
                 emit OrderPartiallyFilled(buyOrderId, newBuyRemaining);
             }
 
-            if (sellFilled) {
+            if (s.sellFilled) {
                 _deactivateOrder(sellOrderId);
                 _removeOrderFromPair(sell.tokenIn, sell.tokenOut, sellOrderId);
                 sell.active = false;
+                sell.remainingIn = 0;
                 emit OrderFilled(sellOrderId);
             } else {
                 if (primaryIsBuy) _updateRemainingIn(sellOrderId, newSellRemaining);
@@ -327,21 +342,15 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             }
 
             // Interactions
-            uint256 keeperFee = notionalAmount / 1000; // 0.1%
-            uint256 protocolFee = (notionalAmount * protocolFeeBps) / 10000;
+            _transferSettlement(buy, sell, s);
 
-            _safeTransferTokenOrETH(sell.tokenIn, buy.maker, executedQuantity);
-            _safeTransferTokenOrETH(
-                buy.tokenIn, sell.maker, notionalAmount - keeperFee - protocolFee
-            );
-            _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
-            if (protocolFee > 0 && treasury != address(0)) {
-                _safeTransferTokenOrETH(buy.tokenIn, treasury, protocolFee);
+            emit OrderMatched(buyOrderId, sellOrderId, msg.sender, s.price, s.executedQuantity);
+
+            // Exit cleanly if the primary buy order closed via dust refund so remaining
+            // counter orders are not attempted against the deactivated primary.
+            if (primaryIsBuy && s.buyDustRefund > 0) {
+                break;
             }
-
-            emit OrderMatched(
-                buyOrderId, sellOrderId, msg.sender, settlementPrice, executedQuantity
-            );
         }
 
         // Single storage write for the primary order's remaining amount.  A primary that
@@ -407,37 +416,82 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         if (!PriceCurve.isMatchable(buy, sell, ts)) revert OrdersNotMatchable();
     }
 
+    struct Settlement {
+        uint256 price;
+        uint256 executedQuantity;
+        uint256 notionalAmount;
+        uint256 buyDustRefund;
+        bool buyFilled;
+        bool sellFilled;
+    }
+
+    function _transferSettlement(Order memory buy, Order memory sell, Settlement memory s) private {
+        uint256 keeperFee = s.notionalAmount / 1000; // 0.1%
+        uint256 protocolFee = (s.notionalAmount * protocolFeeBps) / 10000;
+
+        _safeTransferTokenOrETH(sell.tokenIn, buy.maker, s.executedQuantity);
+        _safeTransferTokenOrETH(buy.tokenIn, sell.maker, s.notionalAmount - keeperFee - protocolFee);
+        _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
+        if (protocolFee > 0 && treasury != address(0)) {
+            _safeTransferTokenOrETH(buy.tokenIn, treasury, protocolFee);
+        }
+        if (s.buyDustRefund > 0) {
+            _safeRefundDust(buy.tokenIn, buy.maker, s.buyDustRefund);
+        }
+    }
+
+    function _minBuyLimitPrice(Order memory buy, uint256 ts) private pure returns (uint256) {
+        if (buy.slope >= 0) {
+            return PriceCurve.currentPriceAtTime(buy, ts);
+        }
+        if (buy.expiry != 0) {
+            return PriceCurve.currentPriceAtTime(buy, buy.expiry);
+        }
+        return buy.minPrice;
+    }
+
     function _computeSettlement(Order memory buy, Order memory sell, uint256 ts)
         private
         pure
-        returns (
-            uint256 settlementPrice,
-            uint256 executedQuantity,
-            uint256 notionalAmount,
-            bool buyFilled,
-            bool sellFilled
-        )
+        returns (Settlement memory s)
     {
-        settlementPrice = PriceCurve.settlementPrice(buy, sell, ts);
-        if (settlementPrice == 0) revert ZeroSettlementPrice();
+        s.price = PriceCurve.settlementPrice(buy, sell, ts);
+        if (s.price == 0) revert ZeroSettlementPrice();
 
         // Prices are buy.tokenIn paid per unit of sell.tokenIn received, scaled by RAY. This is
         // the direction `isMatchable` uses: a buy price is the most the buyer will pay and a
         // sell price is the least the seller accepts.
-        uint256 buyerAffordableQuantity =
-            MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, settlementPrice);
-        executedQuantity =
-            buyerAffordableQuantity < sell.remainingIn ? buyerAffordableQuantity : sell.remainingIn;
-
-        // Reject dust, then round payment up once. The affordable quantity was rounded
-        // down, so even the ceiling fits the buyer's remaining balance.
-        notionalAmount = MathUtils.mulDiv(executedQuantity, settlementPrice, MathUtils.RAY);
-        if (notionalAmount == 0) revert ZeroAmount();
-        if (mulmod(executedQuantity, settlementPrice, MathUtils.RAY) != 0) {
-            ++notionalAmount;
+        //
+        // Fill the whole sell if the buyer can pay for it. Comparing full products first means
+        // an affordable quantity too large for uint256 never has to be computed.
+        s.executedQuantity = sell.remainingIn;
+        if (!MathUtils.mulGte(buy.remainingIn, MathUtils.RAY, sell.remainingIn, s.price)) {
+            s.executedQuantity = MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, s.price);
         }
 
-        buyFilled = (buy.remainingIn - notionalAmount) == 0;
-        sellFilled = (sell.remainingIn - executedQuantity) == 0;
+        // Reject dust, then round payment up once. The quantity never costs more than the
+        // buyer's remaining balance, so even the ceiling fits it.
+        s.notionalAmount = MathUtils.mulDiv(s.executedQuantity, s.price, MathUtils.RAY);
+        if (s.notionalAmount == 0) revert ZeroAmount();
+        if (mulmod(s.executedQuantity, s.price, MathUtils.RAY) != 0) {
+            ++s.notionalAmount;
+        }
+
+        uint256 newBuyRemaining = buy.remainingIn - s.notionalAmount;
+        // Any valid counter-ask has sellPrice >= 0, so settlementPrice >= minBuyPrice / 2.
+        uint256 minSettlementPrice = _minBuyLimitPrice(buy, ts) / 2;
+        if (
+            newBuyRemaining > 0 && minSettlementPrice > MathUtils.RAY
+                && MathUtils.mulDiv(newBuyRemaining, MathUtils.RAY, minSettlementPrice) == 0
+        ) {
+            s.buyDustRefund = newBuyRemaining;
+            s.buyFilled = true;
+        } else {
+            s.buyFilled = newBuyRemaining == 0;
+        }
+
+        // Higher-bidding buyers can lift settlementPrice >= RAY, so no positive sell remainder
+        // is permanently unmatchable.
+        s.sellFilled = (sell.remainingIn - s.executedQuantity) == 0;
     }
 }
