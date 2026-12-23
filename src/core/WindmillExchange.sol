@@ -423,13 +423,16 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         // Prices are buy.tokenIn paid per unit of sell.tokenIn received, scaled by RAY. This is
         // the direction `isMatchable` uses: a buy price is the most the buyer will pay and a
         // sell price is the least the seller accepts.
-        uint256 buyerAffordableQuantity =
-            MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, settlementPrice);
-        executedQuantity =
-            buyerAffordableQuantity < sell.remainingIn ? buyerAffordableQuantity : sell.remainingIn;
+        //
+        // Fill the whole sell if the buyer can pay for it. Comparing full products first means
+        // an affordable quantity too large for uint256 never has to be computed.
+        executedQuantity = sell.remainingIn;
+        if (!MathUtils.mulGte(buy.remainingIn, MathUtils.RAY, sell.remainingIn, settlementPrice)) {
+            executedQuantity = MathUtils.mulDiv(buy.remainingIn, MathUtils.RAY, settlementPrice);
+        }
 
-        // Reject dust, then round payment up once. The affordable quantity was rounded
-        // down, so even the ceiling fits the buyer's remaining balance.
+        // Reject dust, then round payment up once. The quantity never costs more than the
+        // buyer's remaining balance, so even the ceiling fits it.
         notionalAmount = MathUtils.mulDiv(executedQuantity, settlementPrice, MathUtils.RAY);
         if (notionalAmount == 0) revert ZeroAmount();
         if (mulmod(executedQuantity, settlementPrice, MathUtils.RAY) != 0) {
