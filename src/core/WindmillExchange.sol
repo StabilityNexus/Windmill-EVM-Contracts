@@ -263,6 +263,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         // fields (`remainingIn`, `active`) are carried in memory across iterations and
         // flushed to storage a single time after the loop, instead of once per counter order.
         Order memory order = _getOrderMem(orderId);
+        if (!order.active) revert OrderInactive();
         bool primaryIsBuy = order.isBuy;
 
         for (uint256 i = 0; i < len && order.active; i++) {

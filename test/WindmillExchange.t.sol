@@ -1080,6 +1080,22 @@ contract WindmillExchangeTest is Test {
         exchange.matchOrdersBatch(sellId, counterOrderIds, block.timestamp + 1);
     }
 
+    /// @notice An already inactive primary must revert even when counterorders are supplied.
+    function test_matchOrdersBatch_revert_inactivePrimary() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        uint256[] memory counterOrderIds = new uint256[](1);
+        counterOrderIds[0] = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId);
+
+        vm.expectRevert(OrderInactive.selector);
+        exchange.matchOrdersBatch(buyId, counterOrderIds, block.timestamp + 1);
+
+        assertTrue(exchange.getOrder(counterOrderIds[0]).active);
+        assertEq(exchange.getOrder(counterOrderIds[0]).remainingIn, 100 ether);
+    }
+
     /// @notice A filled primary stops the batch and leaves surplus counterorders untouched.
     function test_matchOrdersBatch_stopsWhenPrimaryFilled() public {
         uint256 price = RAY;
