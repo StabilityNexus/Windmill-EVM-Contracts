@@ -252,8 +252,15 @@ RPC aliases (`ethereum`, `sepolia`, `base`, `polygon`, etc.) are pre-configured 
 | `ci.yml` | Push / PR | Format check → Build → Unit tests → Coverage report |
 | `security-slither.yml` | Push / PR | Slither static analysis for vulnerabilities |
 | `gas-snapshot.yml` | Push / PR | Gas baseline and regression checks |
+| `merge-conflict-labeler.yml` | PR / Push to `main` | Labels conflicting PRs `merge-conflict`, notifies the contributor, removes the label when resolved |
 | `nightly-fuzz.yml` | Nightly (cron) | Deep fuzz & invariant testing |
 | `release.yml` | Tag push | Builds and publishes release artifacts |
+
+### Merge conflict notifications
+
+`merge-conflict-labeler.yml` checks open PRs on PR updates and after pushes to `main`. When a PR has merge conflicts it is labelled `merge-conflict` (created automatically if missing) and the PR author is pinged in a comment with rebase instructions. The label is removed automatically once conflicts are resolved, and no repeat comments are posted while a PR stays conflicted.
+
+To also post conflict alerts in `#windmill-exchange`, maintainers can configure the optional repository secret `DISCORD_MERGE_CONFLICT_WEBHOOK` with a Discord channel webhook URL.
 
 ---
 
