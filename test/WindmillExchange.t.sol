@@ -137,6 +137,10 @@ contract RejectETHReceiver {
         return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
     }
 
+    function cancelOrder(WindmillExchange exchange, uint256 orderId) external {
+        exchange.cancelOrder(orderId);
+    }
+
     receive() external payable {
         revert("ETH not accepted");
     }
@@ -439,6 +443,43 @@ contract WindmillExchangeTest is Test {
         vm.prank(alice);
         vm.expectRevert(OrderNotFound.selector);
         exchange.cancelOrder(999);
+    }
+
+    /// @notice A WETH order from a contract that rejects ETH can still be cancelled. The refund
+    /// falls back to WETH instead of reverting with EthTransferFailed.
+    function test_cancelOrder_wethRefundFallsBackToWethForEthRejectingMaker() public {
+        RejectETHReceiver rejecter = new RejectETHReceiver();
+        vm.deal(address(rejecter), 100 ether);
+        vm.prank(address(rejecter));
+        weth.deposit{ value: 100 ether }();
+        rejecter.approveToken(address(weth), address(exchange));
+        uint256 id =
+            rejecter.createOrder(exchange, address(weth), address(tokenB), 100 ether, RAY, true);
+
+        rejecter.cancelOrder(exchange, id);
+
+        assertFalse(exchange.getOrder(id).active, "order cancelled");
+        assertEq(weth.balanceOf(address(rejecter)), 100 ether, "refund paid as WETH");
+        assertEq(address(rejecter).balance, 0, "rejecter holds no ETH");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+    }
+
+    /// @notice With a normal wallet gas limit, an EOA still gets its WETH order refunded as ETH.
+    function test_cancelOrder_wethRefundPaysEthToEoaWithNormalGasLimit() public {
+        vm.prank(alice);
+        uint256 id = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        uint256 ethBefore = alice.balance;
+        uint256 wethBefore = weth.balanceOf(alice);
+
+        vm.prank(alice);
+        exchange.cancelOrder{ gas: 100_000 }(id);
+
+        assertEq(alice.balance - ethBefore, 100 ether, "refund paid as ETH");
+        assertEq(weth.balanceOf(alice), wethBefore, "no WETH sent");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
     }
 
     function test_getOrder_revert_orderNotFound() public {
