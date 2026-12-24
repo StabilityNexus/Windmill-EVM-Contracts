@@ -1512,6 +1512,36 @@ contract WindmillExchangeTest is Test {
         assertEq(tokenA.balanceOf(treasuryAddr) - treasuryBefore, 2 ether);
     }
 
+    /// @notice Large notionals above type(uint256).max / protocolFeeBps must not overflow
+    /// the protocol fee calculation, since the fee itself always fits in uint256.
+    function test_protocolFees_largeNotionalDoesNotOverflow() public {
+        address treasuryAddr = makeAddr("treasury");
+        exchange.setProtocolFee(treasuryAddr, 500);
+
+        // 1e75 * 500 > type(uint256).max, but 1e75 * 500 / 10_000 fits.
+        uint256 huge = 1e75;
+        tokenA.mint(alice, huge);
+        tokenB.mint(bob, huge);
+
+        uint256 buyId = _createBuyOrder(alice, huge, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, huge, RAY, 0, 0);
+
+        uint256 bobABefore = tokenA.balanceOf(bob);
+        uint256 keeperABefore = tokenA.balanceOf(address(this));
+        uint256 treasuryABefore = tokenA.balanceOf(treasuryAddr);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        uint256 keeperFee = huge / 1000;
+        uint256 protocolFee = huge / 20; // 500 bps = 5%
+        assertEq(tokenA.balanceOf(bob) - bobABefore, huge - keeperFee - protocolFee);
+        assertEq(tokenA.balanceOf(address(this)) - keeperABefore, keeperFee);
+        assertEq(tokenA.balanceOf(treasuryAddr) - treasuryABefore, protocolFee);
+        assertEq(tokenB.balanceOf(alice), huge);
+        assertEq(tokenA.balanceOf(address(exchange)), 0, "exchange holds leftover tokenA");
+        assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds leftover tokenB");
+    }
+
     function test_cancelOrder_allowedDuringPause() public {
         uint256 id = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
 
