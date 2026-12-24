@@ -112,6 +112,28 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         TokenTransfer.safeTransfer(token, to, amount);
     }
 
+    /// @dev Cancel refund: like `_safeTransferTokenOrETH`, but if the maker rejects native ETH the
+    ///      WETH is re-wrapped and sent as WETH instead of reverting. All gas is forwarded, since
+    ///      the receiver is the maker cancelling its own order.
+    function _refundCancelledOrder(address token, address to, uint256 amount) private {
+        if (amount == 0) return;
+        if (token == WETH) {
+            if (address(this).balance < amount && IERC20(WETH).balanceOf(address(this)) >= amount) {
+                IWETH(WETH).withdraw(amount);
+            }
+            if (address(this).balance >= amount) {
+                bool success;
+                assembly {
+                    // Zero output buffer, so return data is never copied.
+                    success := call(gas(), to, amount, 0, 0, 0, 0)
+                }
+                if (success) return;
+                IWETH(WETH).deposit{ value: amount }();
+            }
+        }
+        TokenTransfer.safeTransfer(token, to, amount);
+    }
+
     uint256 private constant DUST_ETH_CALL_GAS = 10_000;
     uint256 private constant DUST_WETH_FALLBACK_RESERVE = 150_000;
 
@@ -218,8 +240,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         order.active = false;
         _removeOrderFromPair(tokenIn, tokenOut, orderId);
 
-        // Interaction
-        _safeTransferTokenOrETH(tokenIn, msg.sender, refund);
+        // Interaction: a maker that rejects native ETH gets its WETH refund as WETH.
+        _refundCancelledOrder(tokenIn, msg.sender, refund);
 
         emit OrderCancelled(orderId, msg.sender, refund);
     }
