@@ -113,14 +113,14 @@ flowchart LR
 
 ```js
 const limit = 500;
-const total = Number(await exchange.totalOrders());
+const slotCount = Number(await exchange.getPairSlotCount(tokenA, tokenB));
 const ids = [];
-for (let cursor = 0; cursor < total; cursor += limit) {
+for (let cursor = 0; cursor < slotCount; cursor += limit) {
   ids.push(...(await exchange.getOrdersByPair(tokenA, tokenB, cursor, limit)));
 }
 ```
 
-`totalOrders()` counts orders across all pairs, so it is a safe upper bound for any single pair.
+`getPairSlotCount(tokenA, tokenB)` counts every slot of that pair, including those of cancelled and filled orders, and excludes other pairs. Use it rather than `totalOrders()`, which counts orders across all pairs and would cause extra empty reads.
 
 **Storage trade-off**: slots of closed orders are never reclaimed, so a pair's list grows by one slot per order created. Creating, cancelling and matching orders do not loop over the list, so their cost does not grow with it. Reading a full pair does take more calls as its history grows.
 

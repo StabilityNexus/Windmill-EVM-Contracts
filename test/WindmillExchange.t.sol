@@ -1152,8 +1152,8 @@ contract WindmillExchangeTest is Test {
         uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
         assertEq(page2.length, 0);
 
-        // Paging by `limit` up to `totalOrders()` finds every open order.
-        uint256 total = exchange.totalOrders();
+        // Paging by `limit` up to the pair's slot count finds every open order.
+        uint256 total = exchange.getPairSlotCount(address(tokenA), address(tokenB));
         uint256 found;
         for (uint256 cursor = 0; cursor < total; cursor += 5) {
             uint256[] memory page =
@@ -1164,6 +1164,33 @@ contract WindmillExchangeTest is Test {
             }
         }
         assertEq(found, 10);
+    }
+
+    /// @notice The slot count keeps cancelled and filled orders but ignores other pairs.
+    function test_getPairSlotCount_includesClosedExcludesOtherPairs() public {
+        MockERC20 tokenC = new MockERC20("TokenC", "TKNC");
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenB)), 0);
+
+        uint256 cancelled = _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        uint256 buyId = _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 10 ether, RAY, 0, 0);
+
+        // An order in another pair that shares tokenA.
+        vm.prank(alice);
+        exchange.createOrder(address(tokenA), address(tokenC), 10 ether, RAY, 0, 0, 0, 0, true);
+
+        vm.prank(alice);
+        exchange.cancelOrder(cancelled);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+
+        // No open orders are left in the pair, but its three slots still count.
+        assertEq(exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 10).length, 0);
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenB)), 3);
+        assertEq(exchange.getPairSlotCount(address(tokenB), address(tokenA)), 3);
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenC)), 1);
+        assertEq(exchange.totalOrders(), 4);
     }
 
     receive() external payable { }

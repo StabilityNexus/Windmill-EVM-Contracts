@@ -408,6 +408,15 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         return result;
     }
 
+    function getPairSlotCount(address tokenA, address tokenB)
+        external
+        view
+        override
+        returns (uint256)
+    {
+        return _getPairOrdersCount(tokenA, tokenB);
+    }
+
     function totalOrders() external view override returns (uint256) {
         return _totalOrders();
     }

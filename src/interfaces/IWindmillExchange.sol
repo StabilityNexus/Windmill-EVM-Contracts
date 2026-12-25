@@ -67,8 +67,8 @@ interface IWindmillExchange {
     /// @dev Every order keeps the slot it was created in. Cancelled and filled orders are skipped but
     ///      their slot stays, so `cursor` counts slots, not open orders. A page can be short or empty
     ///      while later pages still hold open orders. To read the whole pair, advance `cursor` by the
-    ///      requested `limit` (not by the returned length) until `cursor >= totalOrders()`, which is
-    ///      never lower than the number of slots in a pair.
+    ///      requested `limit` (not by the returned length) until
+    ///      `cursor >= getPairSlotCount(tokenA, tokenB)`.
     /// @param tokenA One token of the pair, in either order.
     /// @param tokenB The other token of the pair.
     /// @param cursor First slot to read, starting at 0.
@@ -79,6 +79,14 @@ interface IWindmillExchange {
         external
         view
         returns (uint256[] memory);
+
+    /// @notice Returns the number of slots in a pair, the upper bound for `cursor` in `getOrdersByPair`.
+    /// @dev Counts every order ever created in the pair, including cancelled and filled ones, so it
+    ///      never decreases. It is not the number of open orders.
+    /// @param tokenA One token of the pair, in either order.
+    /// @param tokenB The other token of the pair.
+    /// @return Number of slots in the pair.
+    function getPairSlotCount(address tokenA, address tokenB) external view returns (uint256);
 
     /// @notice Returns the number of orders ever created, across all pairs.
     /// @dev Includes cancelled and filled orders, so it never decreases.
