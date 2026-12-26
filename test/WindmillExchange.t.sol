@@ -28,7 +28,6 @@ import {
     InvalidProtocolFee,
     MismatchedValue,
     NativeEthNotSupported,
-    EthTransferFailed,
     KeeperDeadlineExpired,
     EmptyCounterOrders
 } from "../src/core/WindmillExchange.sol";
@@ -1382,7 +1381,7 @@ contract WindmillExchangeTest is Test {
         );
     }
 
-    function test_nativeETH_revertOnFailedEthTransfer() public {
+    function test_nativeETH_rejectingSellerPaidInWeth() public {
         RejectETHReceiver rejecter = new RejectETHReceiver();
         tokenB.mint(address(rejecter), 100 ether);
         rejecter.approveToken(address(tokenB), address(exchange));
@@ -1395,14 +1394,19 @@ contract WindmillExchangeTest is Test {
         uint256 sellId =
             rejecter.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
 
-        vm.expectRevert(EthTransferFailed.selector);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 keeperETHBefore = address(this).balance;
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
 
-        assertTrue(exchange.getOrder(buyId).active, "buy order should still be active");
-        assertTrue(exchange.getOrder(sellId).active, "sell order should still be active");
-        assertEq(weth.balanceOf(address(exchange)), 100 ether, "WETH escrow should be intact");
-        assertEq(tokenB.balanceOf(address(exchange)), 100 ether, "tokenB escrow should be intact");
-        assertEq(address(rejecter).balance, 0, "rejecter should hold no ETH");
+        assertFalse(exchange.getOrder(buyId).active, "buy order should be filled");
+        assertFalse(exchange.getOrder(sellId).active, "sell order should be filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 100 ether);
+        assertEq(weth.balanceOf(address(rejecter)), 99.9 ether);
+        assertEq(address(rejecter).balance, 0);
+        assertEq(address(this).balance - keeperETHBefore, 0.1 ether);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
     }
 
     /// @notice Verifies that prefunded ETH bypasses WETH withdrawal for the seller payout.
@@ -1448,9 +1452,9 @@ contract WindmillExchangeTest is Test {
         assertEq(tokenB.balanceOf(address(exchange)), 0, "tokenB escrow should be fully released");
     }
 
-    /// @notice Verifies that a rejected ETH payout reverts and rolls back when the exchange
-    /// pays from prefunded native ETH and skips the WETH withdrawal.
-    function test_nativeETH_revertOnFailedEthTransferWhenPrefunded() public {
+    /// @notice Verifies that a rejected prefunded ETH payout falls back to WETH while the
+    /// keeper fee is still paid in native ETH.
+    function test_nativeETH_rejectingSellerPaidInWethWhenPrefunded() public {
         RejectETHReceiver rejecter = new RejectETHReceiver();
         tokenB.mint(address(rejecter), 100 ether);
         rejecter.approveToken(address(tokenB), address(exchange));
@@ -1463,21 +1467,126 @@ contract WindmillExchangeTest is Test {
             rejecter.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
 
         uint256 sellerPayout = 99.9 ether;
+        uint256 keeperFee = 0.1 ether;
         vm.deal(address(exchange), sellerPayout);
 
-        vm.expectCall(address(weth), abi.encodeWithSelector(MockWETH.withdraw.selector), 0);
-        vm.expectRevert(EthTransferFailed.selector);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 keeperETHBefore = address(this).balance;
+        vm.expectCall(address(weth), abi.encodeCall(MockWETH.withdraw, (sellerPayout)), 0);
+        vm.expectCall(address(weth), abi.encodeCall(MockWETH.withdraw, (keeperFee)), 1);
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
 
-        assertTrue(exchange.getOrder(buyId).active, "buy order should still be active");
-        assertTrue(exchange.getOrder(sellId).active, "sell order should still be active");
-        assertEq(exchange.getOrder(buyId).remainingIn, 100 ether, "buy order should be unfilled");
-        assertEq(exchange.getOrder(sellId).remainingIn, 100 ether, "sell order should be unfilled");
+        assertFalse(exchange.getOrder(buyId).active, "buy order should be filled");
+        assertFalse(exchange.getOrder(sellId).active, "sell order should be filled");
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 100 ether);
+        assertEq(weth.balanceOf(address(rejecter)), sellerPayout);
+        assertEq(address(rejecter).balance, 0);
+        assertEq(address(this).balance - keeperETHBefore, keeperFee);
+        assertEq(weth.balanceOf(address(exchange)), sellerPayout);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
 
-        assertEq(weth.balanceOf(address(exchange)), 100 ether, "WETH escrow should be intact");
-        assertEq(tokenB.balanceOf(address(exchange)), 100 ether, "tokenB escrow should be intact");
-        assertEq(address(exchange).balance, sellerPayout, "pre-funded ETH should be untouched");
-        assertEq(address(rejecter).balance, 0, "rejecter should hold no ETH");
+    function test_nativeETH_batchNotBlockedByEthRejectingMaker() public {
+        RejectETHReceiver rejecter = new RejectETHReceiver();
+        address charlie = makeAddr("charlie");
+        tokenB.mint(address(rejecter), 100 ether);
+        tokenB.mint(charlie, 100 ether);
+        rejecter.approveToken(address(tokenB), address(exchange));
+        vm.prank(charlie);
+        tokenB.approve(address(exchange), type(uint256).max);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 300 ether }(
+            address(weth), address(tokenB), 300 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 bobSellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+        uint256 rejecterSellId =
+            rejecter.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
+        vm.prank(charlie);
+        uint256 charlieSellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256[] memory sellIds = new uint256[](3);
+        sellIds[0] = bobSellId;
+        sellIds[1] = rejecterSellId;
+        sellIds[2] = charlieSellId;
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 bobETHBefore = bob.balance;
+        uint256 charlieETHBefore = charlie.balance;
+        uint256 keeperETHBefore = address(this).balance;
+
+        exchange.matchOrdersBatch(buyId, sellIds, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(bobSellId).active);
+        assertFalse(exchange.getOrder(rejecterSellId).active);
+        assertFalse(exchange.getOrder(charlieSellId).active);
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 300 ether);
+        assertEq(bob.balance - bobETHBefore, 99.9 ether);
+        assertEq(charlie.balance - charlieETHBefore, 99.9 ether);
+        assertEq(weth.balanceOf(address(rejecter)), 99.9 ether);
+        assertEq(address(rejecter).balance, 0);
+        assertEq(address(this).balance - keeperETHBefore, 0.3 ether);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function test_nativeETH_gasGriefingMakerCannotDrainKeeper() public {
+        GasGriefingETHReceiver griefer = new GasGriefingETHReceiver();
+        tokenB.mint(address(griefer), 100 ether);
+        griefer.approveToken(address(tokenB), address(exchange));
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        uint256 sellId =
+            griefer.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+
+        uint256 gasBefore = gasleft();
+        exchange.matchOrders{ gas: 5_000_000 }(buyId, sellId, block.timestamp + 1);
+        uint256 gasUsed = gasBefore - gasleft();
+
+        emit log_named_uint("gas used by gas-griefing maker payout", gasUsed);
+        assertLt(gasUsed, 400_000, "maker payout gas must remain bounded");
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 100 ether);
+        assertEq(weth.balanceOf(address(griefer)), 99.9 ether);
+        assertEq(address(griefer).balance, 0);
+    }
+
+    function test_nativeETH_returnDataBombMakerPaidInWeth() public {
+        ReturnDataBombETHReceiver bomb = new ReturnDataBombETHReceiver();
+        tokenB.mint(address(bomb), 100 ether);
+        bomb.approveToken(address(tokenB), address(exchange));
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        uint256 sellId =
+            bomb.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, 100 ether);
+        assertEq(weth.balanceOf(address(bomb)), 99.9 ether);
+        assertEq(address(bomb).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
     }
 
     function test_protocolFees_setFeeAndRespectCap() public {
@@ -2009,8 +2118,8 @@ contract WindmillExchangeTest is Test {
         assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds leftover tokenB");
     }
 
-    /// @notice Verifies WETH dust refunds fall back to ERC-20 WETH when the maker rejects ETH,
-    /// while preserving native ETH refunds for EOAs and EthTransferFailed on ordinary payouts.
+    /// @notice Verifies dust and maker payouts fall back to WETH for an ETH-rejecting maker while
+    /// preserving native ETH refunds for EOAs.
     function test_dust_wethRefund_fallbackForEthRejectingMaker() public {
         RejectETHReceiver rejecter = new RejectETHReceiver();
 
@@ -2064,7 +2173,7 @@ contract WindmillExchangeTest is Test {
         exchange.cancelOrder(bobSell);
         assertEq(tokenB.balanceOf(address(exchange)), 0, "exchange holds 0 tokenB");
 
-        // 3. Ordinary WETH->ETH payout to an ETH-rejecting buyer still reverts with EthTransferFailed
+        // 3. An ordinary WETH payout to an ETH-rejecting buyer falls back to WETH.
         tokenA.mint(address(rejecter), 10);
         rejecter.approveToken(address(tokenA), address(exchange));
         uint256 rejecterBuy =
@@ -2075,8 +2184,13 @@ contract WindmillExchangeTest is Test {
         uint256 aliceSellWeth =
             exchange.createOrder(address(weth), address(tokenA), 10, RAY, 0, 0, 0, 0, false);
 
-        vm.expectRevert(EthTransferFailed.selector);
+        uint256 rejecterWethBefore = weth.balanceOf(address(rejecter));
         exchange.matchOrders(rejecterBuy, aliceSellWeth, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(rejecterBuy).active, "rejecter buy order should be filled");
+        assertFalse(exchange.getOrder(aliceSellWeth).active, "Alice's sell order should be filled");
+        assertEq(weth.balanceOf(address(rejecter)) - rejecterWethBefore, 10);
+        assertEq(address(rejecter).balance, 0, "rejecter holds no ETH");
     }
 
     /// @notice Does not prematurely refund a buy remainder that can still fill at a cheaper ask

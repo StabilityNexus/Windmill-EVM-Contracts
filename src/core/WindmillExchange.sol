@@ -113,12 +113,19 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     }
 
     uint256 private constant DUST_ETH_CALL_GAS = 10_000;
-    uint256 private constant DUST_WETH_FALLBACK_RESERVE = 150_000;
+    uint256 private constant MAKER_ETH_CALL_GAS = 100_000;
+    uint256 private constant WETH_FALLBACK_GAS_RESERVE = 150_000;
 
-    function _safeRefundDust(address token, address to, uint256 amount) private {
+    /// @dev Bounds native ETH sends and transfers backed WETH when a recipient rejects ETH.
+    function _safeTransferWithWethFallback(
+        address token,
+        address to,
+        uint256 amount,
+        uint256 ethCallGas
+    ) private {
         if (amount == 0) return;
         if (token == WETH) {
-            if (gasleft() > DUST_ETH_CALL_GAS + DUST_WETH_FALLBACK_RESERVE) {
+            if (gasleft() > ethCallGas + WETH_FALLBACK_GAS_RESERVE) {
                 if (
                     address(this).balance < amount
                         && IERC20(WETH).balanceOf(address(this)) >= amount
@@ -129,10 +136,10 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
                     bool success;
                     assembly {
                         // Use assembly with zero output buffer so oversized returndata is not copied.
-                        success := call(DUST_ETH_CALL_GAS, to, amount, 0, 0, 0, 0)
+                        success := call(ethCallGas, to, amount, 0, 0, 0, 0)
                     }
                     if (success) return;
-                    // Re-wrap if the maker rejects native ETH so WETH escrow stays solvent.
+                    // Re-wrap failed sends so the WETH fallback remains backed.
                     IWETH(WETH).deposit{ value: amount }();
                 }
             } else if (
@@ -428,14 +435,20 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         uint256 keeperFee = s.notionalAmount / 1000; // 0.1%
         uint256 protocolFee = (s.notionalAmount * protocolFeeBps) / 10000;
 
-        _safeTransferTokenOrETH(sell.tokenIn, buy.maker, s.executedQuantity);
-        _safeTransferTokenOrETH(buy.tokenIn, sell.maker, s.notionalAmount - keeperFee - protocolFee);
+        _safeTransferWithWethFallback(
+            sell.tokenIn, buy.maker, s.executedQuantity, MAKER_ETH_CALL_GAS
+        );
+        _safeTransferWithWethFallback(
+            buy.tokenIn, sell.maker, s.notionalAmount - keeperFee - protocolFee, MAKER_ETH_CALL_GAS
+        );
         _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
         if (protocolFee > 0 && treasury != address(0)) {
             _safeTransferTokenOrETH(buy.tokenIn, treasury, protocolFee);
         }
         if (s.buyDustRefund > 0) {
-            _safeRefundDust(buy.tokenIn, buy.maker, s.buyDustRefund);
+            _safeTransferWithWethFallback(
+                buy.tokenIn, buy.maker, s.buyDustRefund, DUST_ETH_CALL_GAS
+            );
         }
     }
 
