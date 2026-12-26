@@ -369,6 +369,22 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         return PriceCurve.currentPriceAtTime(_getOrderMem(orderId), timestamp);
     }
 
+    /// @inheritdoc IWindmillExchange
+    function quoteMatch(uint256 buyOrderId, uint256 sellOrderId)
+        external
+        view
+        override
+        returns (uint256 settlementPrice, uint256 executedQuantity, uint256 paymentAmount)
+    {
+        Order memory buy = _getOrderMem(buyOrderId);
+        Order memory sell = _getOrderMem(sellOrderId);
+
+        _validateMatch(buy, sell, block.timestamp);
+
+        Settlement memory s = _computeSettlement(buy, sell, block.timestamp);
+        return (s.price, s.executedQuantity, s.notionalAmount);
+    }
+
     function getOrder(uint256 orderId) external view override returns (Order memory) {
         return _getOrderMem(orderId);
     }

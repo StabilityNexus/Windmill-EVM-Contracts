@@ -2388,4 +2388,259 @@ contract WindmillExchangeTest is Test {
             _assertRayDiv3TwoStage(followUp, true);
         }
     }
+
+    // ----------------------------------------------------
+    // quoteMatch
+    // ----------------------------------------------------
+
+    function test_quoteMatch_fullFill() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, RAY);
+        assertEq(qty, 100 ether);
+        assertEq(payment, 100 ether);
+    }
+
+    function test_quoteMatch_partialFill_buySmaller() public {
+        uint256 buyId = _createBuyOrder(alice, 50 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, RAY);
+        assertEq(qty, 50 ether);
+        assertEq(payment, 50 ether);
+    }
+
+    function test_quoteMatch_partialFill_sellSmaller() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 40 ether, RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, RAY);
+        assertEq(qty, 40 ether);
+        assertEq(payment, 40 ether);
+    }
+
+    function test_quoteMatch_nonUnitPrice() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, 2 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 50 ether, 2 * RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, 2 * RAY);
+        assertEq(qty, 50 ether);
+        assertEq(payment, 100 ether);
+    }
+
+    /// @dev Two units at 10.25 cost 20.5, rounded up to 21 without reducing the fill.
+    function test_quoteMatch_roundsPaymentUp() public {
+        uint256 price = 41 * RAY / 4;
+        uint256 buyId = _createBuyOrder(alice, 21, price, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 2, price, 0, 0);
+
+        (uint256 quotedPrice, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(quotedPrice, price);
+        assertEq(qty, 2);
+        assertEq(payment, 21);
+    }
+
+    function test_quoteMatch_mixedDecimals() public {
+        DecimalMockERC20 base = new DecimalMockERC20("Wrapped Ether", "WETH", 18);
+        DecimalMockERC20 quoteToken = new DecimalMockERC20("USD Coin", "USDC", 6);
+        uint256 baseAmount = 1e18;
+        uint256 quoteAmount = 3_000e6;
+        uint256 normalizedPrice = (quoteAmount * RAY) / baseAmount;
+
+        quoteToken.mint(alice, quoteAmount);
+        base.mint(bob, baseAmount);
+        vm.prank(alice);
+        quoteToken.approve(address(exchange), type(uint256).max);
+        vm.prank(bob);
+        base.approve(address(exchange), type(uint256).max);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder(
+            address(quoteToken), address(base), quoteAmount, normalizedPrice, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(base), address(quoteToken), baseAmount, normalizedPrice, 0, 0, 0, 0, false
+        );
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, normalizedPrice);
+        assertEq(qty, baseAmount);
+        assertEq(payment, quoteAmount);
+    }
+
+    function test_quoteMatch_dustRefundFill() public {
+        uint256 buyId = _createBuyOrder(alice, 10, 3 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        assertEq(price, 3 * RAY);
+        assertEq(qty, 3);
+        assertEq(payment, 9);
+    }
+
+    function test_quoteMatch_doesNotModifyState() public {
+        uint256 buyAmt = 100 ether;
+        uint256 sellAmt = 100 ether;
+        uint256 buyId = _createBuyOrder(alice, buyAmt, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, sellAmt, RAY, 0, 0);
+
+        uint256 aliceA = tokenA.balanceOf(alice);
+        uint256 bobB = tokenB.balanceOf(bob);
+        uint256 exchangeA = tokenA.balanceOf(address(exchange));
+        uint256 exchangeB = tokenB.balanceOf(address(exchange));
+
+        exchange.quoteMatch(buyId, sellId);
+
+        Order memory buy = exchange.getOrder(buyId);
+        Order memory sell = exchange.getOrder(sellId);
+        assertTrue(buy.active);
+        assertTrue(sell.active);
+        assertEq(buy.remainingIn, buyAmt);
+        assertEq(sell.remainingIn, sellAmt);
+        assertEq(tokenA.balanceOf(alice), aliceA);
+        assertEq(tokenB.balanceOf(bob), bobB);
+        assertEq(tokenA.balanceOf(address(exchange)), exchangeA);
+        assertEq(tokenB.balanceOf(address(exchange)), exchangeB);
+    }
+
+    function test_quoteMatch_allowedDuringPause() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        exchange.pause();
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+        assertEq(price, RAY);
+        assertEq(qty, 100 ether);
+        assertEq(payment, 100 ether);
+    }
+
+    function test_quoteMatch_matchesActualSettlement() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, 2 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 40 ether, 2 * RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+        uint256 exchangeABefore = tokenA.balanceOf(address(exchange));
+
+        vm.expectEmit(true, true, true, true);
+        emit IWindmillExchange.OrderMatched(buyId, sellId, address(this), price, qty);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, qty);
+        assertEq(exchangeABefore - tokenA.balanceOf(address(exchange)), payment);
+    }
+
+    function test_quoteMatch_matchesActualSettlement_withDustRefund() public {
+        uint256 aliceAStart = tokenA.balanceOf(alice);
+        uint256 buyId = _createBuyOrder(alice, 10, 3 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 10, 3 * RAY, 0, 0);
+
+        (uint256 price, uint256 qty, uint256 payment) = exchange.quoteMatch(buyId, sellId);
+
+        uint256 aliceBBefore = tokenB.balanceOf(alice);
+
+        vm.expectEmit(true, true, true, true);
+        emit IWindmillExchange.OrderMatched(buyId, sellId, address(this), price, qty);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+
+        assertEq(tokenB.balanceOf(alice) - aliceBBefore, qty);
+        assertEq(aliceAStart - tokenA.balanceOf(alice), payment);
+        assertFalse(exchange.getOrder(buyId).active);
+    }
+
+    function test_quoteMatch_revert_orderNotFound() public {
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+        vm.expectRevert(OrderNotFound.selector);
+        exchange.quoteMatch(999, sellId);
+    }
+
+    function test_quoteMatch_revert_inactive() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        vm.prank(alice);
+        exchange.cancelOrder(buyId);
+
+        vm.expectRevert(OrderInactive.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
+
+    function test_quoteMatch_revert_expired() public {
+        vm.warp(1000);
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 1500);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY, 0, 0);
+
+        vm.warp(1501);
+        vm.expectRevert(OrderExpired.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
+
+    function test_quoteMatch_revert_selfMatch() public {
+        tokenB.mint(alice, 100 ether);
+        vm.prank(alice);
+        tokenB.approve(address(exchange), type(uint256).max);
+
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+        vm.prank(alice);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(tokenA), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        vm.expectRevert(SelfMatch.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
+
+    function test_quoteMatch_revert_noCross() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY / 2, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100 ether, RAY * 2, 0, 0);
+
+        vm.expectRevert(OrdersNotMatchable.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
+
+    function test_quoteMatch_revert_pairMismatch() public {
+        uint256 buyId = _createBuyOrder(alice, 100 ether, RAY, 0, 0);
+
+        tokenA.mint(bob, 100 ether);
+        vm.prank(bob);
+        tokenA.approve(address(exchange), type(uint256).max);
+        vm.prank(bob);
+        uint256 wrongSellId = exchange.createOrder(
+            address(tokenA), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+
+        vm.expectRevert(PairMismatch.selector);
+        exchange.quoteMatch(buyId, wrongSellId);
+    }
+
+    function test_quoteMatch_revert_subUnitPayment() public {
+        uint256 buyId = _createBuyOrder(alice, 1, RAY / 10, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 1, RAY / 10, 0, 0);
+
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
+
+    function test_quoteMatch_revert_dustBuyAtHighPrice() public {
+        uint256 buyId = _createBuyOrder(alice, 1, 3 * RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 100, 3 * RAY, 0, 0);
+
+        vm.expectRevert(ZeroAmount.selector);
+        exchange.quoteMatch(buyId, sellId);
+    }
 }

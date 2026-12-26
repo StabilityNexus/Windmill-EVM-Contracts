@@ -61,6 +61,11 @@ interface IWindmillExchange {
 
     function currentPrice(uint256 orderId, uint256 timestamp) external view returns (uint256 price);
 
+    function quoteMatch(uint256 buyOrderId, uint256 sellOrderId)
+        external
+        view
+        returns (uint256 settlementPrice, uint256 executedQuantity, uint256 paymentAmount);
+
     function getOrder(uint256 orderId) external view returns (Order memory);
 
     function getOrdersByPair(address tokenA, address tokenB, uint256 cursor, uint256 limit)
