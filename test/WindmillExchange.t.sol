@@ -28,6 +28,7 @@ import {
     InvalidProtocolFee,
     MismatchedValue,
     NativeEthNotSupported,
+    InsufficientGasForPayout,
     KeeperDeadlineExpired,
     EmptyCounterOrders
 } from "../src/core/WindmillExchange.sol";
@@ -1407,6 +1408,32 @@ contract WindmillExchangeTest is Test {
         assertEq(weth.balanceOf(address(exchange)), 0);
         assertEq(address(exchange).balance, 0);
         assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function test_nativeETH_lowGasMakerPayoutRevertsInsteadOfPayingWeth() public {
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        vm.expectRevert(InsufficientGasForPayout.selector);
+        exchange.matchOrders{ gas: 290_000 }(buyId, sellId, block.timestamp + 1);
+
+        assertTrue(exchange.getOrder(buyId).active, "buy remains active after gas guard revert");
+        assertTrue(exchange.getOrder(sellId).active, "sell remains active after gas guard revert");
+        assertEq(weth.balanceOf(bob), 0, "low-gas attempt must not pay WETH");
+
+        exchange.matchOrders{ gas: 5_000_000 }(buyId, sellId, block.timestamp + 1);
+
+        assertEq(bob.balance - bobETHBefore, 99.9 ether, "seller receives native ETH");
+        assertEq(weth.balanceOf(bob), 0, "seller receives no WETH");
+        assertFalse(exchange.getOrder(buyId).active, "buy order is filled");
+        assertFalse(exchange.getOrder(sellId).active, "sell order is filled");
     }
 
     /// @notice Verifies that prefunded ETH bypasses WETH withdrawal for the seller payout.

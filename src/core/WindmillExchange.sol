@@ -33,6 +33,7 @@ error InvalidProtocolFee();
 error MismatchedValue();
 error NativeEthNotSupported();
 error EthTransferFailed();
+error InsufficientGasForPayout();
 error KeeperDeadlineExpired();
 error EmptyCounterOrders();
 
@@ -116,12 +117,13 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     uint256 private constant MAKER_ETH_CALL_GAS = 100_000;
     uint256 private constant WETH_FALLBACK_GAS_RESERVE = 150_000;
 
-    /// @dev Bounds native ETH sends and transfers backed WETH when a recipient rejects ETH.
+    /// @dev Bounds ETH sends, falls back to WETH on rejection, and can require enough maker gas.
     function _safeTransferWithWethFallback(
         address token,
         address to,
         uint256 amount,
-        uint256 ethCallGas
+        uint256 ethCallGas,
+        bool revertOnLowGas
     ) private {
         if (amount == 0) return;
         if (token == WETH) {
@@ -142,6 +144,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
                     // Re-wrap failed sends so the WETH fallback remains backed.
                     IWETH(WETH).deposit{ value: amount }();
                 }
+            } else if (revertOnLowGas) {
+                revert InsufficientGasForPayout();
             } else if (
                 IERC20(WETH).balanceOf(address(this)) < amount && address(this).balance >= amount
             ) {
@@ -436,10 +440,14 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         uint256 protocolFee = (s.notionalAmount * protocolFeeBps) / 10000;
 
         _safeTransferWithWethFallback(
-            sell.tokenIn, buy.maker, s.executedQuantity, MAKER_ETH_CALL_GAS
+            sell.tokenIn, buy.maker, s.executedQuantity, MAKER_ETH_CALL_GAS, true
         );
         _safeTransferWithWethFallback(
-            buy.tokenIn, sell.maker, s.notionalAmount - keeperFee - protocolFee, MAKER_ETH_CALL_GAS
+            buy.tokenIn,
+            sell.maker,
+            s.notionalAmount - keeperFee - protocolFee,
+            MAKER_ETH_CALL_GAS,
+            true
         );
         _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
         if (protocolFee > 0 && treasury != address(0)) {
@@ -447,7 +455,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         }
         if (s.buyDustRefund > 0) {
             _safeTransferWithWethFallback(
-                buy.tokenIn, buy.maker, s.buyDustRefund, DUST_ETH_CALL_GAS
+                buy.tokenIn, buy.maker, s.buyDustRefund, DUST_ETH_CALL_GAS, false
             );
         }
     }
