@@ -60,6 +60,7 @@ Orders (buy and sell) are submitted on-chain and continuously matched by keeper 
 - **Dynamic pricing curves**: configurable `PriceCurve` and `MathUtils` libraries drive matching rewards.
 - **Safe token handling**: `TokenTransfer` library with reentrancy-aware ERC20 transfers.
 - **Auction-based incentive model**: keepers earn on each executed match.
+- **Gasless order intents (EIP-712)**: makers sign orders off-chain; any relayer can submit them on-chain using the maker's existing ERC-20 allowance.
 - **Foundry toolchain**: build, fuzz, gas-snapshot, and Slither workflows out of the box.
 
 ---
@@ -102,6 +103,21 @@ flowchart LR
     X -->|settle + pay keeper| U
     K -.->|scan OrderCreated events| X
 ```
+
+### Gasless order intents (EIP-712)
+
+Makers can sign an `OrderIntent` off-chain and let any relayer submit it on-chain:
+
+1. Approve the exchange for `tokenIn`.
+2. Sign the EIP-712 typed data with domain `{ name: "WindmillExchange", version: "1", chainId, verifyingContract: exchange }` and primary type:
+
+   ```text
+   OrderIntent(address maker,address tokenIn,address tokenOut,uint256 amountIn,uint256 startPrice,int256 slope,uint256 minPrice,uint256 maxPrice,uint256 expiry,bool isBuy,uint256 nonce,uint256 deadline)
+   ```
+
+3. The relayer calls `createOrderWithSignature(intent, signature)` at or before `deadline`, using `orderIntentNonces(maker)` as `nonce`.
+
+The exchange verifies the signature, consumes the nonce, pulls `tokenIn` from the maker's ERC-20 allowance and stores a normal order for keepers to match. `OrderIntentConsumed` records the relayer and order ID. Native ETH is not accepted for signed intents; use WETH and an ERC-20 allowance instead.
 
 ---
 

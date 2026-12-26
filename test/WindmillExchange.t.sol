@@ -5,7 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { WindmillExchange } from "../src/core/WindmillExchange.sol";
 import { IWindmillExchange } from "../src/interfaces/IWindmillExchange.sol";
 import { MockERC20 as DecimalMockERC20 } from "../src/mocks/MockERC20.sol";
-import { Order } from "../src/types/OrderTypes.sol";
+import { Order, OrderIntent } from "../src/types/OrderTypes.sol";
 import { MathUtils } from "../src/libraries/MathUtils.sol";
 import {
     ZeroAddress,
@@ -30,7 +30,10 @@ import {
     NativeEthNotSupported,
     EthTransferFailed,
     KeeperDeadlineExpired,
-    EmptyCounterOrders
+    EmptyCounterOrders,
+    IntentDeadlineExpired,
+    InvalidIntentNonce,
+    InvalidIntentSignature
 } from "../src/core/WindmillExchange.sol";
 import { OrderNotFound } from "../src/storage/OrderStorage.sol";
 
@@ -200,8 +203,17 @@ contract WindmillExchangeTest is Test {
 
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
+    uint256 internal constant INTENT_MAKER_PK = 0xA11CE;
+    address internal intentMaker;
+    bytes32 internal constant DOMAIN_TYPEHASH = keccak256(
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    );
+    bytes32 internal constant ORDER_INTENT_TYPEHASH = keccak256(
+        "OrderIntent(address maker,address tokenIn,address tokenOut,uint256 amountIn,uint256 startPrice,int256 slope,uint256 minPrice,uint256 maxPrice,uint256 expiry,bool isBuy,uint256 nonce,uint256 deadline)"
+    );
 
     function setUp() public {
+        intentMaker = vm.addr(INTENT_MAKER_PK);
         weth = new MockWETH();
         exchange = new WindmillExchange(address(weth));
         tokenA = new MockERC20("TokenA", "TKNA");
@@ -225,9 +237,74 @@ contract WindmillExchangeTest is Test {
         tokenB.approve(address(exchange), type(uint256).max);
         vm.prank(bob);
         weth.approve(address(exchange), type(uint256).max);
+
+        tokenA.mint(intentMaker, 1_000_000 ether);
+        tokenB.mint(intentMaker, 1_000_000 ether);
+        weth.mint(intentMaker, 1_000_000 ether);
+        vm.startPrank(intentMaker);
+        tokenA.approve(address(exchange), type(uint256).max);
+        tokenB.approve(address(exchange), type(uint256).max);
+        weth.approve(address(exchange), type(uint256).max);
+        vm.stopPrank();
     }
 
     // Helpers
+
+    function _intentDigest(OrderIntent memory intent) internal view returns (bytes32) {
+        bytes32 domainSeparator = keccak256(
+            abi.encode(
+                DOMAIN_TYPEHASH,
+                keccak256("WindmillExchange"),
+                keccak256("1"),
+                block.chainid,
+                address(exchange)
+            )
+        );
+        bytes32 structHash = keccak256(
+            abi.encode(
+                ORDER_INTENT_TYPEHASH,
+                intent.maker,
+                intent.tokenIn,
+                intent.tokenOut,
+                intent.amountIn,
+                intent.startPrice,
+                intent.slope,
+                intent.minPrice,
+                intent.maxPrice,
+                intent.expiry,
+                intent.isBuy,
+                intent.nonce,
+                intent.deadline
+            )
+        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+    }
+
+    function _signIntent(OrderIntent memory intent, uint256 privateKey)
+        internal
+        view
+        returns (bytes memory)
+    {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, _intentDigest(intent));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _buyIntent() internal view returns (OrderIntent memory) {
+        return OrderIntent({
+            maker: intentMaker,
+            tokenIn: address(tokenA),
+            tokenOut: address(tokenB),
+            amountIn: 100 ether,
+            startPrice: 2 * RAY,
+            slope: 0,
+            minPrice: 0,
+            maxPrice: 0,
+            expiry: 0,
+            isBuy: true,
+            nonce: exchange.orderIntentNonces(intentMaker),
+            deadline: block.timestamp + 1 hours
+        });
+    }
 
     /// @dev Alice buys tokenB with tokenA.  tokenIn=tokenA, tokenOut=tokenB.
     function _createBuyOrder(
@@ -316,6 +393,174 @@ contract WindmillExchangeTest is Test {
             exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, type(uint256).max).length,
             2
         );
+    }
+
+    // createOrderWithSignature — success
+
+    function test_createOrderWithSignature_success() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        uint256 makerBalanceBefore = tokenA.balanceOf(intentMaker);
+
+        vm.expectEmit(true, true, true, true);
+        emit IWindmillExchange.OrderCreated(
+            1, intentMaker, address(tokenA), address(tokenB), 100 ether, true
+        );
+        vm.expectEmit(true, true, true, true);
+        emit IWindmillExchange.OrderIntentConsumed(intentMaker, 0, bob, 1);
+
+        vm.prank(bob);
+        uint256 id = exchange.createOrderWithSignature(intent, signature);
+
+        assertEq(id, 1);
+        Order memory order = exchange.getOrder(id);
+        assertEq(order.maker, intentMaker);
+        assertEq(order.tokenIn, address(tokenA));
+        assertEq(order.tokenOut, address(tokenB));
+        assertEq(order.amountIn, 100 ether);
+        assertEq(order.remainingIn, 100 ether);
+        assertEq(order.startPrice, 2 * RAY);
+        assertTrue(order.isBuy);
+        assertTrue(order.active);
+        assertEq(tokenA.balanceOf(intentMaker), makerBalanceBefore - 100 ether);
+        assertEq(tokenA.balanceOf(address(exchange)), 100 ether);
+        assertEq(tokenA.balanceOf(bob), 0);
+        assertEq(exchange.orderIntentNonces(intentMaker), 1);
+        assertEq(exchange.totalOrders(), 1);
+        assertEq(exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 10).length, 1);
+    }
+
+    function test_createOrderWithSignature_nextNonceAndMakerCancel() public {
+        OrderIntent memory first = _buyIntent();
+        vm.prank(bob);
+        uint256 firstId =
+            exchange.createOrderWithSignature(first, _signIntent(first, INTENT_MAKER_PK));
+
+        OrderIntent memory second = _buyIntent();
+        assertEq(second.nonce, 1);
+        vm.prank(alice);
+        uint256 secondId =
+            exchange.createOrderWithSignature(second, _signIntent(second, INTENT_MAKER_PK));
+
+        assertEq(firstId, 1);
+        assertEq(secondId, 2);
+        assertEq(exchange.orderIntentNonces(intentMaker), 2);
+
+        uint256 makerBalanceBefore = tokenA.balanceOf(intentMaker);
+        vm.prank(intentMaker);
+        exchange.cancelOrder(firstId);
+
+        assertEq(tokenA.balanceOf(intentMaker), makerBalanceBefore + 100 ether);
+        assertFalse(exchange.getOrder(firstId).active);
+        assertTrue(exchange.getOrder(secondId).active);
+    }
+
+    function test_createOrderWithSignature_wethIntent() public {
+        OrderIntent memory intent = _buyIntent();
+        intent.tokenIn = address(weth);
+        intent.amountIn = 25 ether;
+        intent.startPrice = 3 * RAY;
+
+        vm.prank(bob);
+        uint256 id = exchange.createOrderWithSignature(intent, _signIntent(intent, INTENT_MAKER_PK));
+
+        assertEq(exchange.getOrder(id).maker, intentMaker);
+        assertEq(weth.balanceOf(intentMaker), 1_000_000 ether - 25 ether);
+        assertEq(weth.balanceOf(address(exchange)), 25 ether);
+        assertEq(tokenB.balanceOf(intentMaker), 1_000_000 ether);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_createOrderWithSignature_deadlineBoundary() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        vm.warp(intent.deadline);
+
+        vm.prank(bob);
+        uint256 id = exchange.createOrderWithSignature(intent, signature);
+        assertEq(exchange.getOrder(id).maker, intentMaker);
+    }
+
+    // createOrderWithSignature — reverts
+
+    function test_createOrderWithSignature_revert_replay() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+
+        vm.prank(bob);
+        exchange.createOrderWithSignature(intent, signature);
+
+        vm.prank(alice);
+        vm.expectRevert(InvalidIntentNonce.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_wrongSigner() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, 0xB0B);
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_tamperedIntent() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        intent.amountIn += 1 ether;
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_deadlineExpired() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        vm.warp(intent.deadline + 1);
+
+        vm.prank(bob);
+        vm.expectRevert(IntentDeadlineExpired.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_zeroMaker() public {
+        OrderIntent memory intent = _buyIntent();
+        intent.maker = address(0);
+
+        vm.prank(bob);
+        vm.expectRevert(ZeroAddress.selector);
+        exchange.createOrderWithSignature(intent, new bytes(65));
+    }
+
+    function test_createOrderWithSignature_revert_chainBoundSignature() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        vm.chainId(block.chainid + 1);
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_paused() public {
+        OrderIntent memory intent = _buyIntent();
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+        exchange.pause();
+
+        vm.prank(bob);
+        vm.expectRevert(ExchangePaused.selector);
+        exchange.createOrderWithSignature(intent, signature);
+    }
+
+    function test_createOrderWithSignature_revert_invalidExpiry() public {
+        OrderIntent memory intent = _buyIntent();
+        intent.expiry = block.timestamp;
+        bytes memory signature = _signIntent(intent, INTENT_MAKER_PK);
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidExpiry.selector);
+        exchange.createOrderWithSignature(intent, signature);
     }
 
     // createOrder — reverts
