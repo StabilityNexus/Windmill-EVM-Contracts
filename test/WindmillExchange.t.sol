@@ -260,23 +260,24 @@ contract WindmillExchangeTest is Test {
                 address(exchange)
             )
         );
-        bytes32 structHash = keccak256(
-            abi.encode(
-                ORDER_INTENT_TYPEHASH,
-                intent.maker,
-                intent.tokenIn,
-                intent.tokenOut,
-                intent.amountIn,
-                intent.startPrice,
-                intent.slope,
-                intent.minPrice,
-                intent.maxPrice,
-                intent.expiry,
-                intent.isBuy,
-                intent.nonce,
-                intent.deadline
-            )
+        bytes memory head = abi.encode(
+            ORDER_INTENT_TYPEHASH,
+            intent.maker,
+            intent.tokenIn,
+            intent.tokenOut,
+            intent.amountIn,
+            intent.startPrice,
+            intent.slope
         );
+        bytes memory tail = abi.encode(
+            intent.minPrice,
+            intent.maxPrice,
+            intent.expiry,
+            intent.isBuy,
+            intent.nonce,
+            intent.deadline
+        );
+        bytes32 structHash = keccak256(abi.encodePacked(head, tail));
         return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
     }
 

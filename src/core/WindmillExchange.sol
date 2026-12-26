@@ -181,16 +181,22 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     ) external payable override nonReentrant whenNotPaused returns (uint256 orderId) {
         // Checks + effects — store and register BEFORE the external transfer (CEI)
         orderId = _storeNewOrder(
-            msg.sender,
-            tokenIn,
-            tokenOut,
-            amountIn,
-            startPrice,
-            slope,
-            minPrice,
-            maxPrice,
-            expiry,
-            isBuy
+            Order({
+                id: 0,
+                maker: msg.sender,
+                isBuy: isBuy,
+                active: true,
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                amountIn: amountIn,
+                remainingIn: amountIn,
+                startPrice: startPrice,
+                slope: slope,
+                minPrice: minPrice,
+                maxPrice: maxPrice,
+                createdAt: block.timestamp,
+                expiry: expiry
+            })
         );
 
         // Interactions
@@ -225,16 +231,22 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         _orderIntentNonces[intent.maker] = intent.nonce + 1;
 
         orderId = _storeNewOrder(
-            intent.maker,
-            intent.tokenIn,
-            intent.tokenOut,
-            intent.amountIn,
-            intent.startPrice,
-            intent.slope,
-            intent.minPrice,
-            intent.maxPrice,
-            intent.expiry,
-            intent.isBuy
+            Order({
+                id: 0,
+                maker: intent.maker,
+                isBuy: intent.isBuy,
+                active: true,
+                tokenIn: intent.tokenIn,
+                tokenOut: intent.tokenOut,
+                amountIn: intent.amountIn,
+                remainingIn: intent.amountIn,
+                startPrice: intent.startPrice,
+                slope: intent.slope,
+                minPrice: intent.minPrice,
+                maxPrice: intent.maxPrice,
+                createdAt: block.timestamp,
+                expiry: intent.expiry
+            })
         );
 
         _pullToken(intent.tokenIn, intent.maker, intent.amountIn);
@@ -250,45 +262,19 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         return _orderIntentNonces[maker];
     }
 
-    function _storeNewOrder(
-        address maker,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 startPrice,
-        int256 slope,
-        uint256 minPrice,
-        uint256 maxPrice,
-        uint256 expiry,
-        bool isBuy
-    ) private returns (uint256 orderId) {
-        if (tokenIn == address(0) || tokenOut == address(0)) revert ZeroAddress();
-        if (tokenIn == tokenOut) revert SameToken();
-        if (amountIn == 0) revert ZeroAmount();
-        if (startPrice == 0) revert ZeroStartPrice();
-        if (expiry != 0 && expiry <= block.timestamp) revert InvalidExpiry();
-        if (maxPrice != 0 && maxPrice < minPrice) revert InvalidPriceBounds();
-        if (slope != 0 && MathUtils.abs(slope) > SLOPE_ABS_LIMIT) revert SlopeOverflow();
-
-        Order memory order = Order({
-            id: 0,
-            maker: maker,
-            isBuy: isBuy,
-            active: true,
-            tokenIn: tokenIn,
-            tokenOut: tokenOut,
-            amountIn: amountIn,
-            remainingIn: amountIn,
-            startPrice: startPrice,
-            slope: slope,
-            minPrice: minPrice,
-            maxPrice: maxPrice,
-            createdAt: block.timestamp,
-            expiry: expiry
-        });
+    function _storeNewOrder(Order memory order) private returns (uint256 orderId) {
+        if (order.tokenIn == address(0) || order.tokenOut == address(0)) revert ZeroAddress();
+        if (order.tokenIn == order.tokenOut) revert SameToken();
+        if (order.amountIn == 0) revert ZeroAmount();
+        if (order.startPrice == 0) revert ZeroStartPrice();
+        if (order.expiry != 0 && order.expiry <= block.timestamp) revert InvalidExpiry();
+        if (order.maxPrice != 0 && order.maxPrice < order.minPrice) revert InvalidPriceBounds();
+        if (order.slope != 0 && MathUtils.abs(order.slope) > SLOPE_ABS_LIMIT) {
+            revert SlopeOverflow();
+        }
 
         orderId = _storeOrder(order);
-        _addOrderToPair(tokenIn, tokenOut, orderId);
+        _addOrderToPair(order.tokenIn, order.tokenOut, orderId);
     }
 
     function _pullToken(address tokenIn, address maker, uint256 amountIn) private {
@@ -300,23 +286,24 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     }
 
     function _hashOrderIntent(OrderIntent calldata intent) private pure returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                _ORDER_INTENT_TYPEHASH,
-                intent.maker,
-                intent.tokenIn,
-                intent.tokenOut,
-                intent.amountIn,
-                intent.startPrice,
-                intent.slope,
-                intent.minPrice,
-                intent.maxPrice,
-                intent.expiry,
-                intent.isBuy,
-                intent.nonce,
-                intent.deadline
-            )
+        bytes memory head = abi.encode(
+            _ORDER_INTENT_TYPEHASH,
+            intent.maker,
+            intent.tokenIn,
+            intent.tokenOut,
+            intent.amountIn,
+            intent.startPrice,
+            intent.slope
         );
+        bytes memory tail = abi.encode(
+            intent.minPrice,
+            intent.maxPrice,
+            intent.expiry,
+            intent.isBuy,
+            intent.nonce,
+            intent.deadline
+        );
+        return keccak256(abi.encodePacked(head, tail));
     }
 
     function _buildDomainSeparator() private view returns (bytes32) {
