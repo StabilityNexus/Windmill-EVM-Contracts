@@ -61,6 +61,24 @@ interface IWindmillExchange {
 
     function currentPrice(uint256 orderId, uint256 timestamp) external view returns (uint256 price);
 
+    /// @notice Previews settlement of a buy order against a sell order at the current block timestamp.
+    /// @dev Uses the same validation and settlement math as `matchOrders`. Reverts with the same
+    ///      errors for missing, inactive, expired, mismatched, self-matched, non-crossing, or dust
+    ///      fills. Does not modify contract state. Remains callable while the exchange is paused.
+    ///      The quote is evaluated at `block.timestamp`, so sloping orders can produce a different
+    ///      result in a later block. A successful quote does not guarantee that `matchOrders` will
+    ///      succeed, because settlement still performs token or ETH transfers.
+    /// @param buyOrderId Identifier of the buy order.
+    /// @param sellOrderId Identifier of the sell order.
+    /// @return settlementPrice Midpoint settlement price, scaled by RAY.
+    /// @return executedQuantity Amount of `sell.tokenIn` that would be filled, in raw token units.
+    /// @return paymentAmount Gross amount of `buy.tokenIn` the buyer would pay, in raw token units,
+    ///         before the keeper fee and protocol fee are deducted.
+    function quoteMatch(uint256 buyOrderId, uint256 sellOrderId)
+        external
+        view
+        returns (uint256 settlementPrice, uint256 executedQuantity, uint256 paymentAmount);
+
     function getOrder(uint256 orderId) external view returns (Order memory);
 
     /// @notice Returns the open order ids of a pair found in the slots `[cursor, cursor + limit)`.
