@@ -2,7 +2,7 @@
 pragma solidity ^0.8.23;
 
 import { IERC20 } from "../interfaces/IERC20.sol";
-import { Order } from "../types/OrderTypes.sol";
+import { Order, OrderIntent } from "../types/OrderTypes.sol";
 import { OrderStorage } from "../storage/OrderStorage.sol";
 import { PairStorage } from "../storage/PairStorage.sol";
 import { PriceCurve } from "../libraries/PriceCurve.sol";
@@ -10,6 +10,7 @@ import { TokenTransfer } from "../libraries/TokenTransfer.sol";
 import { MathUtils } from "../libraries/MathUtils.sol";
 import { IWindmillExchange } from "../interfaces/IWindmillExchange.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 error ZeroAddress();
 error SameToken();
@@ -35,6 +36,9 @@ error NativeEthNotSupported();
 error EthTransferFailed();
 error KeeperDeadlineExpired();
 error EmptyCounterOrders();
+error IntentDeadlineExpired();
+error InvalidIntentNonce();
+error InvalidIntentSignature();
 
 interface IWETH {
     function deposit() external payable;
@@ -47,6 +51,20 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     address public immutable WETH;
     address public treasury;
     uint256 public protocolFeeBps;
+
+    bytes32 private constant _DOMAIN_TYPEHASH = keccak256(
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    );
+    bytes32 private constant _ORDER_INTENT_TYPEHASH = keccak256(
+        "OrderIntent(address maker,address tokenIn,address tokenOut,uint256 amountIn,uint256 startPrice,int256 slope,uint256 minPrice,uint256 maxPrice,uint256 expiry,bool isBuy,uint256 nonce,uint256 deadline)"
+    );
+    bytes32 private constant _HASHED_NAME = keccak256("WindmillExchange");
+    bytes32 private constant _HASHED_VERSION = keccak256("1");
+
+    uint256 private immutable _cachedChainId;
+    address private immutable _cachedThis;
+    bytes32 private immutable _cachedDomainSeparator;
+    mapping(address => uint256) private _orderIntentNonces;
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -62,6 +80,9 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         if (_weth == address(0)) revert ZeroAddress();
         owner = msg.sender;
         WETH = _weth;
+        _cachedChainId = block.chainid;
+        _cachedThis = address(this);
+        _cachedDomainSeparator = _buildDomainSeparator();
     }
 
     receive() external payable { }
@@ -158,7 +179,89 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         uint256 expiry,
         bool isBuy
     ) external payable override nonReentrant whenNotPaused returns (uint256 orderId) {
-        // Checks
+        // Checks + effects — store and register BEFORE the external transfer (CEI)
+        orderId = _storeNewOrder(
+            msg.sender,
+            tokenIn,
+            tokenOut,
+            amountIn,
+            startPrice,
+            slope,
+            minPrice,
+            maxPrice,
+            expiry,
+            isBuy
+        );
+
+        // Interactions
+        if (tokenIn == WETH && msg.value > 0) {
+            if (msg.value != amountIn) revert MismatchedValue();
+            IWETH(WETH).deposit{ value: msg.value }();
+        } else {
+            if (msg.value > 0) revert NativeEthNotSupported();
+            _pullToken(tokenIn, msg.sender, amountIn);
+        }
+
+        emit OrderCreated(orderId, msg.sender, tokenIn, tokenOut, amountIn, isBuy);
+    }
+
+    /// @inheritdoc IWindmillExchange
+    function createOrderWithSignature(OrderIntent calldata intent, bytes calldata signature)
+        external
+        override
+        nonReentrant
+        whenNotPaused
+        returns (uint256 orderId)
+    {
+        if (intent.maker == address(0)) revert ZeroAddress();
+        if (block.timestamp > intent.deadline) revert IntentDeadlineExpired();
+        if (intent.nonce != _orderIntentNonces[intent.maker]) revert InvalidIntentNonce();
+
+        bytes32 digest = _hashTypedDataV4(_hashOrderIntent(intent));
+        if (ECDSA.recoverCalldata(digest, signature) != intent.maker) {
+            revert InvalidIntentSignature();
+        }
+
+        _orderIntentNonces[intent.maker] = intent.nonce + 1;
+
+        orderId = _storeNewOrder(
+            intent.maker,
+            intent.tokenIn,
+            intent.tokenOut,
+            intent.amountIn,
+            intent.startPrice,
+            intent.slope,
+            intent.minPrice,
+            intent.maxPrice,
+            intent.expiry,
+            intent.isBuy
+        );
+
+        _pullToken(intent.tokenIn, intent.maker, intent.amountIn);
+
+        emit OrderCreated(
+            orderId, intent.maker, intent.tokenIn, intent.tokenOut, intent.amountIn, intent.isBuy
+        );
+        emit OrderIntentConsumed(intent.maker, intent.nonce, msg.sender, orderId);
+    }
+
+    /// @inheritdoc IWindmillExchange
+    function orderIntentNonces(address maker) external view override returns (uint256) {
+        return _orderIntentNonces[maker];
+    }
+
+    function _storeNewOrder(
+        address maker,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 startPrice,
+        int256 slope,
+        uint256 minPrice,
+        uint256 maxPrice,
+        uint256 expiry,
+        bool isBuy
+    ) private returns (uint256 orderId) {
         if (tokenIn == address(0) || tokenOut == address(0)) revert ZeroAddress();
         if (tokenIn == tokenOut) revert SameToken();
         if (amountIn == 0) revert ZeroAmount();
@@ -167,10 +270,9 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         if (maxPrice != 0 && maxPrice < minPrice) revert InvalidPriceBounds();
         if (slope != 0 && MathUtils.abs(slope) > SLOPE_ABS_LIMIT) revert SlopeOverflow();
 
-        // Effects — store and register BEFORE the external transfer (CEI)
         Order memory order = Order({
             id: 0,
-            maker: msg.sender,
+            maker: maker,
             isBuy: isBuy,
             active: true,
             tokenIn: tokenIn,
@@ -187,21 +289,53 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
 
         orderId = _storeOrder(order);
         _addOrderToPair(tokenIn, tokenOut, orderId);
+    }
 
-        // Interactions
-        if (tokenIn == WETH && msg.value > 0) {
-            if (msg.value != amountIn) revert MismatchedValue();
-            IWETH(WETH).deposit{ value: msg.value }();
-        } else {
-            if (msg.value > 0) revert NativeEthNotSupported();
-            uint256 balBefore = IERC20(tokenIn).balanceOf(address(this));
-            TokenTransfer.safeTransferFrom(tokenIn, msg.sender, address(this), amountIn);
-            if (IERC20(tokenIn).balanceOf(address(this)) - balBefore != amountIn) {
-                revert UnsupportedTokenBehavior();
-            }
+    function _pullToken(address tokenIn, address maker, uint256 amountIn) private {
+        uint256 balBefore = IERC20(tokenIn).balanceOf(address(this));
+        TokenTransfer.safeTransferFrom(tokenIn, maker, address(this), amountIn);
+        if (IERC20(tokenIn).balanceOf(address(this)) - balBefore != amountIn) {
+            revert UnsupportedTokenBehavior();
         }
+    }
 
-        emit OrderCreated(orderId, msg.sender, tokenIn, tokenOut, amountIn, isBuy);
+    function _hashOrderIntent(OrderIntent calldata intent) private pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _ORDER_INTENT_TYPEHASH,
+                intent.maker,
+                intent.tokenIn,
+                intent.tokenOut,
+                intent.amountIn,
+                intent.startPrice,
+                intent.slope,
+                intent.minPrice,
+                intent.maxPrice,
+                intent.expiry,
+                intent.isBuy,
+                intent.nonce,
+                intent.deadline
+            )
+        );
+    }
+
+    function _buildDomainSeparator() private view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                _DOMAIN_TYPEHASH, _HASHED_NAME, _HASHED_VERSION, block.chainid, address(this)
+            )
+        );
+    }
+
+    function _domainSeparatorV4() private view returns (bytes32) {
+        if (block.chainid == _cachedChainId && address(this) == _cachedThis) {
+            return _cachedDomainSeparator;
+        }
+        return _buildDomainSeparator();
+    }
+
+    function _hashTypedDataV4(bytes32 structHash) private view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", _domainSeparatorV4(), structHash));
     }
 
     function cancelOrder(uint256 orderId) external override nonReentrant {
