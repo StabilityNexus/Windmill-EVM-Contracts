@@ -86,7 +86,7 @@ WindmillExchangeTest:test_nativeETH_gasGriefingMakerCannotDrainKeeper() (gas: 92
 WindmillExchangeTest:test_nativeETH_lowGasMakerPayoutRevertsInsteadOfPayingWeth() (gas: 616904)
 WindmillExchangeTest:test_nativeETH_rejectingSellerPaidInWeth() (gas: 832333)
 WindmillExchangeTest:test_nativeETH_rejectingSellerPaidInWethWhenPrefunded() (gas: 840935)
-WindmillExchangeTest:test_nativeETH_returnDataBombMakerPaidInWeth() (gas: 825873)
+WindmillExchangeTest:test_nativeETH_returnDataBombMakerPaidInWeth() (gas: 893244)
 WindmillExchangeTest:test_nativeETH_revertOnMismatchedValue() (gas: 289196)
 WindmillExchangeTest:test_nativeETH_revertOnNonWethValue() (gas: 289237)
 WindmillExchangeTest:test_nativeETH_skipUnwrapWhenPrefunded() (gas: 579814)

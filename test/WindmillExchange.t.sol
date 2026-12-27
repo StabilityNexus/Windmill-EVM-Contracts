@@ -1604,7 +1604,19 @@ contract WindmillExchangeTest is Test {
             bomb.createOrder(exchange, address(tokenB), address(weth), 100 ether, RAY, false);
         uint256 aliceBBefore = tokenB.balanceOf(alice);
 
+        uint256 beforeMatch = vm.snapshotState();
+        vm.etch(address(bomb), type(RejectETHReceiver).runtimeCode);
+        uint256 gasBefore = gasleft();
         exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+        uint256 plainRevertGas = gasBefore - gasleft();
+        assertTrue(vm.revertToStateAndDelete(beforeMatch));
+
+        vm.expectCall(address(bomb), 99.9 ether, bytes(""));
+        gasBefore = gasleft();
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+        uint256 largeRevertGas = gasBefore - gasleft();
+
+        assertLt(largeRevertGas, plainRevertGas + 8_000, "large revert data must not be copied");
 
         assertFalse(exchange.getOrder(buyId).active);
         assertFalse(exchange.getOrder(sellId).active);
