@@ -392,12 +392,29 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         uint256 size = remaining < limit ? remaining : limit;
 
         uint256[] memory result = new uint256[](size);
+        uint256 found = 0;
 
         for (uint256 i; i < size; i++) {
-            result[i] = _getPairOrderIdAt(tokenA, tokenB, cursor + i);
+            uint256 orderId = _getPairOrderIdAt(tokenA, tokenB, cursor + i);
+            if (_isOrderInPair(tokenA, tokenB, orderId)) {
+                result[found++] = orderId;
+            }
         }
 
+        // Drop the unused tail left by skipped orders.
+        assembly {
+            mstore(result, found)
+        }
         return result;
+    }
+
+    function getPairSlotCount(address tokenA, address tokenB)
+        external
+        view
+        override
+        returns (uint256)
+    {
+        return _getPairOrdersCount(tokenA, tokenB);
     }
 
     function totalOrders() external view override returns (uint256) {
