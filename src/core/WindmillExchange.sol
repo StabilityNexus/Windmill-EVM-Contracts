@@ -455,7 +455,9 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
 
     function _transferSettlement(Order memory buy, Order memory sell, Settlement memory s) private {
         uint256 keeperFee = s.notionalAmount / 1000; // 0.1%
-        uint256 protocolFee = (s.notionalAmount * protocolFeeBps) / 10000;
+        // protocolFeeBps <= 500, so the quotient always fits uint256 even when the raw product
+        // would overflow. Use mulDiv for the same overflow safety as _computeSettlement.
+        uint256 protocolFee = MathUtils.mulDiv(s.notionalAmount, protocolFeeBps, 10_000);
 
         _safeTransferWithWethFallback(
             sell.tokenIn, buy.maker, s.executedQuantity, MAKER_ETH_CALL_GAS, true
