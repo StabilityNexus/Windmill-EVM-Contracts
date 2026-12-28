@@ -165,6 +165,7 @@ git push origin feature/your-feature-name
 ### After Submission
 
 - Post your PR in `#windmill-exchange` on Discord for visibility (**IMPORTANT**).
+- If your PR is labelled `merge-conflict`, rebase onto the latest `main` and force-push; the label is removed automatically once conflicts are resolved and CI notifies you in a PR comment.
 - Respond to review comments promptly (CodeRabbit runs on every PR).
 - Make requested changes in new commits.
 - Use `[WIP]` in your PR title for incomplete PRs.
