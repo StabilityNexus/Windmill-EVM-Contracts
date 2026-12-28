@@ -13,7 +13,8 @@ This document lists the active maintainers of **Windmill EVM Contracts**.
 - Review and merge pull requests for this repository.
 - Moderate discussions in the `#windmill-exchange` Discord channel.
 - Own the deployment records in `Deployments.md`.
-- Keep CI workflows (CI, Slither, gas, fuzz, release) healthy.
+- Keep CI workflows (CI, Slither, gas, fuzz, release, merge-conflict labeler) healthy.
+- Maintain the optional `DISCORD_MERGE_CONFLICT_WEBHOOK` secret used by the merge conflict labeler to alert contributors in `#windmill-exchange`.
 
 ## How to reach maintainers
 
