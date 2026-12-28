@@ -399,7 +399,7 @@ contract WindmillExchangeTest is Test {
         uint256 middle = _createBuyOrder(alice, 20 ether, RAY, 0, 0);
         uint256 last = _createBuyOrder(alice, 30 ether, RAY, 0, 0);
 
-        // Cancelling the middle order moves the last order into its position.
+        // Cancelling the middle order leaves the last order in its own slot.
         vm.prank(alice);
         exchange.cancelOrder(middle);
 
@@ -409,7 +409,7 @@ contract WindmillExchangeTest is Test {
         assertEq(orders[0], first);
         assertEq(orders[1], last);
 
-        // Cancelling the moved order exercises its updated pair index.
+        // The last order's pair index is still valid, so it can be cancelled too.
         vm.prank(alice);
         exchange.cancelOrder(last);
 
@@ -1094,6 +1094,103 @@ contract WindmillExchangeTest is Test {
         uint256[] memory emptyPage =
             exchange.getOrdersByPair(address(tokenA), address(tokenB), 15, 5);
         assertEq(emptyPage.length, 0);
+    }
+
+    function test_ordersByPair_pagination_cancelBetweenPages() public {
+        for (uint256 i = 0; i < 10; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+
+        vm.prank(alice);
+        exchange.cancelOrder(2);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+
+        bool seen;
+        for (uint256 i = 0; i < page1.length; i++) {
+            if (page1[i] == 10) seen = true;
+        }
+        for (uint256 i = 0; i < page2.length; i++) {
+            if (page2[i] == 10) seen = true;
+        }
+        assertTrue(seen, "order 10 skipped");
+    }
+
+    /// @notice An order filled between two page reads must not move a later order out of view.
+    function test_ordersByPair_pagination_fillBetweenPages() public {
+        for (uint256 i = 0; i < 10; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+
+        uint256[] memory page1 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 5);
+        assertEq(page1.length, 5);
+
+        uint256 sellId = _createSellOrder(bob, 10 ether, RAY, 0, 0);
+        exchange.matchOrders(2, sellId, block.timestamp);
+        assertFalse(exchange.getOrder(2).active);
+        assertFalse(exchange.getOrder(sellId).active);
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 5);
+        for (uint256 i = 0; i < page2.length; i++) {
+            assertEq(page2[i], i + 6);
+        }
+    }
+
+    /// @notice A page whose orders are all closed is empty, but later pages still return open orders.
+    function test_ordersByPair_pagination_emptyIntermediatePage() public {
+        for (uint256 i = 0; i < 15; i++) {
+            _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        }
+        for (uint256 id = 6; id <= 10; id++) {
+            vm.prank(alice);
+            exchange.cancelOrder(id);
+        }
+
+        uint256[] memory page2 = exchange.getOrdersByPair(address(tokenA), address(tokenB), 5, 5);
+        assertEq(page2.length, 0);
+
+        // Paging by `limit` up to the pair's slot count finds every open order.
+        uint256 total = exchange.getPairSlotCount(address(tokenA), address(tokenB));
+        uint256 found;
+        for (uint256 cursor = 0; cursor < total; cursor += 5) {
+            uint256[] memory page =
+                exchange.getOrdersByPair(address(tokenA), address(tokenB), cursor, 5);
+            for (uint256 i = 0; i < page.length; i++) {
+                assertEq(page[i], found < 5 ? found + 1 : found + 6);
+                found++;
+            }
+        }
+        assertEq(found, 10);
+    }
+
+    /// @notice The slot count keeps cancelled and filled orders but ignores other pairs.
+    function test_getPairSlotCount_includesClosedExcludesOtherPairs() public {
+        MockERC20 tokenC = new MockERC20("TokenC", "TKNC");
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenB)), 0);
+
+        uint256 cancelled = _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        uint256 buyId = _createBuyOrder(alice, 10 ether, RAY, 0, 0);
+        uint256 sellId = _createSellOrder(bob, 10 ether, RAY, 0, 0);
+
+        // An order in another pair that shares tokenA.
+        vm.prank(alice);
+        exchange.createOrder(address(tokenA), address(tokenC), 10 ether, RAY, 0, 0, 0, 0, true);
+
+        vm.prank(alice);
+        exchange.cancelOrder(cancelled);
+        exchange.matchOrders(buyId, sellId, block.timestamp);
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(sellId).active);
+
+        // No open orders are left in the pair, but its three slots still count.
+        assertEq(exchange.getOrdersByPair(address(tokenA), address(tokenB), 0, 10).length, 0);
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenB)), 3);
+        assertEq(exchange.getPairSlotCount(address(tokenB), address(tokenA)), 3);
+        assertEq(exchange.getPairSlotCount(address(tokenA), address(tokenC)), 1);
+        assertEq(exchange.totalOrders(), 4);
     }
 
     receive() external payable { }
