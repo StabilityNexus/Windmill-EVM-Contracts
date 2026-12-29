@@ -162,8 +162,44 @@ contract GasGriefingETHReceiver {
         return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
     }
 
+    function cancelOrder(WindmillExchange exchange, uint256 orderId) external {
+        exchange.cancelOrder(orderId);
+    }
+
     receive() external payable {
         while (true) { }
+    }
+}
+
+/// @dev Accepts ETH but spends gas in receive(), like a wallet that records each deposit.
+contract StorageWritingETHReceiver {
+    uint256 public lastDeposit;
+    uint256 public lastBlock;
+    uint256 public depositCount;
+
+    function approveToken(address token, address spender) external {
+        MockERC20(token).approve(spender, type(uint256).max);
+    }
+
+    function createOrder(
+        WindmillExchange exchange,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 startPrice,
+        bool isBuy
+    ) external returns (uint256) {
+        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
+    }
+
+    function cancelOrder(WindmillExchange exchange, uint256 orderId) external {
+        exchange.cancelOrder(orderId);
+    }
+
+    receive() external payable {
+        lastDeposit = msg.value;
+        lastBlock = block.number;
+        depositCount++;
     }
 }
 
@@ -465,8 +501,9 @@ contract WindmillExchangeTest is Test {
         assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
     }
 
-    /// @notice With a normal wallet gas limit, an EOA still gets its WETH order refunded as ETH.
-    function test_cancelOrder_wethRefundPaysEthToEoaWithNormalGasLimit() public {
+    /// @notice An EOA's WETH refund is never paid as WETH: too little gas reverts the cancel, and a
+    /// normal limit pays ETH.
+    function test_cancelOrder_wethRefundToEoaRevertsOnLowGasThenPaysEth() public {
         vm.prank(alice);
         uint256 id = exchange.createOrder{ value: 100 ether }(
             address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
@@ -475,10 +512,54 @@ contract WindmillExchangeTest is Test {
         uint256 wethBefore = weth.balanceOf(alice);
 
         vm.prank(alice);
-        exchange.cancelOrder{ gas: 100_000 }(id);
+        vm.expectRevert(InsufficientGasForPayout.selector);
+        exchange.cancelOrder{ gas: 250_000 }(id);
+        assertTrue(exchange.getOrder(id).active, "order stays active after the gas guard revert");
+        assertEq(weth.balanceOf(alice), wethBefore, "low-gas attempt must not pay WETH");
+
+        vm.prank(alice);
+        exchange.cancelOrder{ gas: 300_000 }(id);
 
         assertEq(alice.balance - ethBefore, 100 ether, "refund paid as ETH");
         assertEq(weth.balanceOf(alice), wethBefore, "no WETH sent");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+    }
+
+    /// @notice A maker whose receive() burns all the gas it is given can still cancel a WETH
+    /// order. 500,000 gas is a normal wallet limit; this cancel needs about 260,000.
+    function test_cancelOrder_wethRefundFallsBackToWethWhenReceiverBurnsGas() public {
+        GasGriefingETHReceiver burner = new GasGriefingETHReceiver();
+        vm.deal(address(burner), 100 ether);
+        vm.prank(address(burner));
+        weth.deposit{ value: 100 ether }();
+        burner.approveToken(address(weth), address(exchange));
+        uint256 id =
+            burner.createOrder(exchange, address(weth), address(tokenB), 100 ether, RAY, true);
+
+        burner.cancelOrder{ gas: 500_000 }(exchange, id);
+
+        assertFalse(exchange.getOrder(id).active, "order cancelled");
+        assertEq(weth.balanceOf(address(burner)), 100 ether, "refund paid as WETH");
+        assertEq(address(burner).balance, 0, "burner holds no ETH");
+        assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
+        assertEq(address(exchange).balance, 0, "exchange holds 0 ETH");
+    }
+
+    /// @notice A maker whose receive() accepts ETH but writes storage still gets ETH.
+    function test_cancelOrder_wethRefundPaysEthToGasUsingReceiver() public {
+        StorageWritingETHReceiver wallet = new StorageWritingETHReceiver();
+        vm.deal(address(wallet), 100 ether);
+        vm.prank(address(wallet));
+        weth.deposit{ value: 100 ether }();
+        wallet.approveToken(address(weth), address(exchange));
+        uint256 id =
+            wallet.createOrder(exchange, address(weth), address(tokenB), 100 ether, RAY, true);
+
+        wallet.cancelOrder{ gas: 500_000 }(exchange, id);
+
+        assertEq(address(wallet).balance, 100 ether, "refund paid as ETH");
+        assertEq(weth.balanceOf(address(wallet)), 0, "no WETH sent");
+        assertEq(wallet.lastDeposit(), 100 ether, "receive() ran");
         assertEq(weth.balanceOf(address(exchange)), 0, "exchange holds 0 WETH");
     }
 
