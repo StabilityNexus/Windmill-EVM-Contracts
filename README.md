@@ -119,6 +119,27 @@ Makers can sign an `OrderIntent` off-chain and let any relayer submit it on-chai
 
 The exchange verifies the signature, consumes the nonce, pulls `tokenIn` from the maker's ERC-20 allowance and stores a normal order for keepers to match. `OrderIntentConsumed` records the relayer and order ID. Native ETH is not accepted for signed intents; use WETH and an ERC-20 allowance instead.
 
+### Reading a pair's orders
+
+`getOrdersByPair(tokenA, tokenB, cursor, limit)` reads `limit` slots starting at `cursor` and returns the ids of the orders that are still open.
+
+- **Cursor**: each order keeps the slot it was created in, so `cursor` counts slots, not open orders.
+- **Count**: cancelled and filled orders are skipped, so a page can be short or empty while later pages still hold open orders. Do not stop at a short page.
+- **Page size**: `limit` is capped at 500 slots.
+
+```js
+const limit = 500;
+const slotCount = Number(await exchange.getPairSlotCount(tokenA, tokenB));
+const ids = [];
+for (let cursor = 0; cursor < slotCount; cursor += limit) {
+  ids.push(...(await exchange.getOrdersByPair(tokenA, tokenB, cursor, limit)));
+}
+```
+
+`getPairSlotCount(tokenA, tokenB)` counts every slot of that pair, including those of cancelled and filled orders, and excludes other pairs. Use it rather than `totalOrders()`, which counts orders across all pairs and would cause extra empty reads.
+
+**Storage trade-off**: slots of closed orders are never reclaimed, so a pair's list grows by one slot per order created. Creating, cancelling and matching orders do not loop over the list, so their cost does not grow with it. Reading a full pair does take more calls as its history grows.
+
 ---
 
 ## 🛠️ Tech Stack
@@ -268,8 +289,15 @@ RPC aliases (`ethereum`, `sepolia`, `base`, `polygon`, etc.) are pre-configured 
 | `ci.yml` | Push / PR | Format check → Build → Unit tests → Coverage report |
 | `security-slither.yml` | Push / PR | Slither static analysis for vulnerabilities |
 | `gas-snapshot.yml` | Push / PR | Gas baseline and regression checks |
+| `merge-conflict-labeler.yml` | PR / Push to `main` | Labels conflicting PRs `merge-conflict`, notifies the contributor, removes the label when resolved |
 | `nightly-fuzz.yml` | Nightly (cron) | Deep fuzz & invariant testing |
 | `release.yml` | Tag push | Builds and publishes release artifacts |
+
+### Merge conflict notifications
+
+`merge-conflict-labeler.yml` checks open PRs on PR updates and after pushes to `main`. When a PR has merge conflicts it is labelled `merge-conflict` (created automatically if missing) and the PR author is pinged in a comment with rebase instructions. The label is removed automatically once conflicts are resolved, and no repeat comments are posted while a PR stays conflicted.
+
+To also post conflict alerts in `#windmill-exchange`, maintainers can configure the optional repository secret `DISCORD_MERGE_CONFLICT_WEBHOOK` with a Discord channel webhook URL.
 
 ---
 

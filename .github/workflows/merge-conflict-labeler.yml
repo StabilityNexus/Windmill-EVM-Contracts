@@ -1,0 +1,194 @@
+name: Merge Conflict Labeler
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Conflicts can also appear when another PR is merged into the base branch.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# `pull_request_target` runs with base-repository credentials, so this workflow
+# deliberately never checks out or executes pull request code — it only uses the
+# GitHub REST API on PR metadata.
+permissions:
+  contents: read
+  issues: write # ensure the label exists and manage labels on pull requests
+  pull-requests: write
+
+concurrency:
+  group: merge-conflict-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  label-and-notify:
+    name: Label conflicts and notify contributor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check mergeable state, update label, notify author
+        uses: actions/github-script@v7
+        env:
+          DISCORD_MERGE_CONFLICT_WEBHOOK: ${{ secrets.DISCORD_MERGE_CONFLICT_WEBHOOK }}
+        with:
+          script: |
+            const CONFLICT_LABEL = {
+              name: 'merge-conflict',
+              color: 'b60205',
+              description: 'Pull request has merge conflicts with the base branch',
+            };
+            const MAX_MERGEABILITY_CHECKS = 5;
+            const MERGEABILITY_POLL_MS = 1500;
+            const discordWebhook = process.env.DISCORD_MERGE_CONFLICT_WEBHOOK;
+            const { owner, repo } = context.repo;
+
+            async function ensureLabel() {
+              try {
+                await github.rest.issues.createLabel({ owner, repo, ...CONFLICT_LABEL });
+                core.info(`Created label '${CONFLICT_LABEL.name}'.`);
+              } catch (error) {
+                // 422 means the label already exists.
+                if (error.status !== 422) throw error;
+              }
+            }
+
+            async function getMergeablePull(number) {
+              let pull;
+              for (let attempt = 1; attempt <= MAX_MERGEABILITY_CHECKS; attempt++) {
+                ({ data: pull } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: number,
+                }));
+                // GitHub computes mergeability asynchronously; null means "still calculating".
+                if (pull.mergeable !== null || pull.state !== 'open') return pull;
+                core.info(
+                  `Mergeability of #${number} still calculating ` +
+                    `(attempt ${attempt}/${MAX_MERGEABILITY_CHECKS}); waiting...`
+                );
+                await new Promise((resolve) => setTimeout(resolve, MERGEABILITY_POLL_MS));
+              }
+              return pull;
+            }
+
+            async function getLabelNames(number) {
+              const { data } = await github.rest.issues.listLabelsOnIssue({
+                owner,
+                repo,
+                issue_number: number,
+                per_page: 100,
+              });
+              return new Set(data.map((label) => label.name));
+            }
+
+            function buildComment(pull) {
+              const baseRef = pull.base.ref;
+              return [
+                '<!-- windmill-merge-conflict-bot -->',
+                `Hi @${pull.user.login} - PR #${pull.number} has merge conflicts with ` +
+                  `\`${baseRef}\` and has been labelled \`${CONFLICT_LABEL.name}\`.`,
+                '',
+                'Please refresh your branch to resolve them:',
+                '',
+                '```bash',
+                'git fetch upstream',
+                `git rebase upstream/${baseRef}`,
+                'git push --force-with-lease',
+                '```',
+                '',
+                `The \`${CONFLICT_LABEL.name}\` label is removed automatically once the ` +
+                  'conflicts are resolved. Post in `#windmill-exchange` on Discord if you need help.',
+              ].join('\n');
+            }
+
+            async function notifyContributor(pull) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull.number,
+                body: buildComment(pull),
+              });
+              core.info(`Notified @${pull.user.login} on #${pull.number}.`);
+
+              if (discordWebhook) {
+                const response = await fetch(discordWebhook, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    content:
+                      `⚠️ Merge conflict on PR #${pull.number} (${pull.title}) ` +
+                      `by @${pull.user.login}: ${pull.html_url}\n` +
+                      `Please rebase onto \`${pull.base.ref}\` and share updates in #windmill-exchange.`,
+                  }),
+                });
+                if (!response.ok) {
+                  core.warning(
+                    `Discord notification failed for #${pull.number}: HTTP ${response.status}`
+                  );
+                }
+              }
+            }
+
+            async function checkPull(number) {
+              const pull = await getMergeablePull(number);
+              if (pull.state !== 'open') return;
+              if (pull.mergeable === null) {
+                core.warning(`Skipping #${number}: GitHub has not finished computing mergeability.`);
+                return;
+              }
+
+              const hasConflict = pull.mergeable === false || pull.mergeable_state === 'dirty';
+              const labels = await getLabelNames(number);
+              const isLabeled = labels.has(CONFLICT_LABEL.name);
+
+              // Only notify on the conflict transition so pushes while still conflicted
+              // do not spam the contributor.
+              if (hasConflict && !isLabeled) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: number,
+                  labels: [CONFLICT_LABEL.name],
+                });
+                core.info(`Added '${CONFLICT_LABEL.name}' to #${number}.`);
+                await notifyContributor(pull);
+              } else if (!hasConflict && isLabeled) {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: number,
+                  name: CONFLICT_LABEL.name,
+                });
+                core.info(`Removed '${CONFLICT_LABEL.name}' from #${number}.`);
+              } else {
+                core.info(
+                  `#${number}: no change needed (conflict=${hasConflict}, labeled=${isLabeled}).`
+                );
+              }
+            }
+
+            await ensureLabel();
+
+            const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
+            let pullNumbers;
+            if (context.eventName === 'pull_request_target') {
+              pullNumbers = [context.payload.pull_request.number];
+            } else {
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                base: repoInfo.default_branch,
+                per_page: 100,
+              });
+              pullNumbers = pulls.map((pull) => pull.number);
+              core.info(`Checking ${pullNumbers.length} open PR(s) targeting ${repoInfo.default_branch}.`);
+            }
+
+            for (const number of pullNumbers) {
+              try {
+                await checkPull(number);
+              } catch (error) {
+                core.warning(`Failed to process PR #${number}: ${error.message}`);
+              }
+            }
