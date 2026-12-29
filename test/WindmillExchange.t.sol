@@ -5,7 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { WindmillExchange } from "../src/core/WindmillExchange.sol";
 import { IWindmillExchange } from "../src/interfaces/IWindmillExchange.sol";
 import { MockERC20 as DecimalMockERC20 } from "../src/mocks/MockERC20.sol";
-import { Order, OrderIntent } from "../src/types/OrderTypes.sol";
+import { Order, OrderIntent, CancelOrderIntent } from "../src/types/OrderTypes.sol";
 import { MathUtils } from "../src/libraries/MathUtils.sol";
 import {
     ZeroAddress,
@@ -211,6 +211,8 @@ contract WindmillExchangeTest is Test {
     bytes32 internal constant ORDER_INTENT_TYPEHASH = keccak256(
         "OrderIntent(address maker,address tokenIn,address tokenOut,uint256 amountIn,uint256 startPrice,int256 slope,uint256 minPrice,uint256 maxPrice,uint256 expiry,bool isBuy,uint256 nonce,uint256 deadline)"
     );
+    bytes32 internal constant CANCEL_ORDER_INTENT_TYPEHASH =
+        keccak256("CancelOrderIntent(address maker,uint256 nonce)");
 
     function setUp() public {
         intentMaker = vm.addr(INTENT_MAKER_PK);
@@ -287,6 +289,30 @@ contract WindmillExchangeTest is Test {
         returns (bytes memory)
     {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, _intentDigest(intent));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _cancelDigest(CancelOrderIntent memory intent) internal view returns (bytes32) {
+        bytes32 domainSeparator = keccak256(
+            abi.encode(
+                DOMAIN_TYPEHASH,
+                keccak256("WindmillExchange"),
+                keccak256("1"),
+                block.chainid,
+                address(exchange)
+            )
+        );
+        bytes32 structHash =
+            keccak256(abi.encode(CANCEL_ORDER_INTENT_TYPEHASH, intent.maker, intent.nonce));
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+    }
+
+    function _signCancel(CancelOrderIntent memory intent, uint256 privateKey)
+        internal
+        view
+        returns (bytes memory)
+    {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, _cancelDigest(intent));
         return abi.encodePacked(r, s, v);
     }
 
@@ -562,6 +588,104 @@ contract WindmillExchangeTest is Test {
         vm.prank(bob);
         vm.expectRevert(InvalidExpiry.selector);
         exchange.createOrderWithSignature(intent, signature);
+    }
+
+    // cancelOrderIntent
+
+    function test_cancelOrderIntent_consumesNonceWithoutTouchingAllowance() public {
+        uint256 nonce = exchange.orderIntentNonces(intentMaker);
+        CancelOrderIntent memory cancel = CancelOrderIntent({ maker: intentMaker, nonce: nonce });
+        bytes memory signature = _signCancel(cancel, INTENT_MAKER_PK);
+
+        vm.expectEmit(true, true, true, false);
+        emit IWindmillExchange.OrderIntentCancelled(intentMaker, nonce, bob);
+
+        vm.prank(bob);
+        exchange.cancelOrderIntent(cancel, signature);
+
+        assertEq(exchange.orderIntentNonces(intentMaker), nonce + 1);
+        assertEq(tokenA.allowance(intentMaker, address(exchange)), type(uint256).max);
+        assertEq(exchange.totalOrders(), 0);
+
+        // The pending creation intent with the cancelled nonce can no longer be submitted.
+        OrderIntent memory pending = _buyIntent();
+        pending.nonce = nonce;
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentNonce.selector);
+        exchange.createOrderWithSignature(pending, _signIntent(pending, INTENT_MAKER_PK));
+
+        // The next nonce still works with the existing allowance.
+        OrderIntent memory next = _buyIntent();
+        assertEq(next.nonce, nonce + 1);
+        vm.prank(bob);
+        uint256 id = exchange.createOrderWithSignature(next, _signIntent(next, INTENT_MAKER_PK));
+        assertEq(exchange.getOrder(id).maker, intentMaker);
+    }
+
+    function test_cancelOrderIntent_allowsClearingExpiredCurrentNonce() public {
+        uint256 nonce = exchange.orderIntentNonces(intentMaker);
+        OrderIntent memory expired = _buyIntent();
+        expired.deadline = block.timestamp;
+        bytes memory expiredSignature = _signIntent(expired, INTENT_MAKER_PK);
+        vm.warp(block.timestamp + 1);
+
+        vm.prank(bob);
+        vm.expectRevert(IntentDeadlineExpired.selector);
+        exchange.createOrderWithSignature(expired, expiredSignature);
+
+        CancelOrderIntent memory cancel = CancelOrderIntent({ maker: intentMaker, nonce: nonce });
+        vm.prank(bob);
+        exchange.cancelOrderIntent(cancel, _signCancel(cancel, INTENT_MAKER_PK));
+        assertEq(exchange.orderIntentNonces(intentMaker), nonce + 1);
+    }
+
+    function test_cancelOrderIntent_rejectsCreationSignature() public {
+        OrderIntent memory intent = _buyIntent();
+        CancelOrderIntent memory cancel =
+            CancelOrderIntent({ maker: intent.maker, nonce: intent.nonce });
+        bytes memory creationSignature = _signIntent(intent, INTENT_MAKER_PK);
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.cancelOrderIntent(cancel, creationSignature);
+
+        bytes memory cancelSignature = _signCancel(cancel, INTENT_MAKER_PK);
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.createOrderWithSignature(intent, cancelSignature);
+    }
+
+    function test_cancelOrderIntent_revert_wrongSigner() public {
+        CancelOrderIntent memory cancel = CancelOrderIntent({
+            maker: intentMaker, nonce: exchange.orderIntentNonces(intentMaker)
+        });
+
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentSignature.selector);
+        exchange.cancelOrderIntent(cancel, _signCancel(cancel, 0xB0B));
+    }
+
+    function test_cancelOrderIntent_revert_invalidNonceAndZeroMaker() public {
+        CancelOrderIntent memory stale = CancelOrderIntent({ maker: intentMaker, nonce: 7 });
+        vm.prank(bob);
+        vm.expectRevert(InvalidIntentNonce.selector);
+        exchange.cancelOrderIntent(stale, _signCancel(stale, INTENT_MAKER_PK));
+
+        CancelOrderIntent memory zero = CancelOrderIntent({ maker: address(0), nonce: 0 });
+        vm.prank(bob);
+        vm.expectRevert(ZeroAddress.selector);
+        exchange.cancelOrderIntent(zero, new bytes(65));
+    }
+
+    function test_cancelOrderIntent_revert_paused() public {
+        CancelOrderIntent memory cancel = CancelOrderIntent({
+            maker: intentMaker, nonce: exchange.orderIntentNonces(intentMaker)
+        });
+        exchange.pause();
+
+        vm.prank(bob);
+        vm.expectRevert(ExchangePaused.selector);
+        exchange.cancelOrderIntent(cancel, _signCancel(cancel, INTENT_MAKER_PK));
     }
 
     // createOrder — reverts

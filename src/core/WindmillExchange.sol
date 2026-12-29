@@ -2,7 +2,7 @@
 pragma solidity ^0.8.23;
 
 import { IERC20 } from "../interfaces/IERC20.sol";
-import { Order, OrderIntent } from "../types/OrderTypes.sol";
+import { Order, OrderIntent, CancelOrderIntent } from "../types/OrderTypes.sol";
 import { OrderStorage } from "../storage/OrderStorage.sol";
 import { PairStorage } from "../storage/PairStorage.sol";
 import { PriceCurve } from "../libraries/PriceCurve.sol";
@@ -59,6 +59,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     bytes32 private constant _ORDER_INTENT_TYPEHASH = keccak256(
         "OrderIntent(address maker,address tokenIn,address tokenOut,uint256 amountIn,uint256 startPrice,int256 slope,uint256 minPrice,uint256 maxPrice,uint256 expiry,bool isBuy,uint256 nonce,uint256 deadline)"
     );
+    bytes32 private constant _CANCEL_ORDER_INTENT_TYPEHASH =
+        keccak256("CancelOrderIntent(address maker,uint256 nonce)");
     bytes32 private constant _HASHED_NAME = keccak256("WindmillExchange");
     bytes32 private constant _HASHED_VERSION = keccak256("1");
 
@@ -269,6 +271,25 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
     }
 
     /// @inheritdoc IWindmillExchange
+    function cancelOrderIntent(CancelOrderIntent calldata intent, bytes calldata signature)
+        external
+        override
+        nonReentrant
+        whenNotPaused
+    {
+        if (intent.maker == address(0)) revert ZeroAddress();
+        if (intent.nonce != _orderIntentNonces[intent.maker]) revert InvalidIntentNonce();
+
+        bytes32 digest = _hashTypedDataV4(_hashCancelOrderIntent(intent));
+        if (ECDSA.recoverCalldata(digest, signature) != intent.maker) {
+            revert InvalidIntentSignature();
+        }
+
+        _orderIntentNonces[intent.maker] = intent.nonce + 1;
+        emit OrderIntentCancelled(intent.maker, intent.nonce, msg.sender);
+    }
+
+    /// @inheritdoc IWindmillExchange
     function orderIntentNonces(address maker) external view override returns (uint256) {
         return _orderIntentNonces[maker];
     }
@@ -315,6 +336,14 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             intent.deadline
         );
         return keccak256(abi.encodePacked(head, tail));
+    }
+
+    function _hashCancelOrderIntent(CancelOrderIntent calldata intent)
+        private
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(_CANCEL_ORDER_INTENT_TYPEHASH, intent.maker, intent.nonce));
     }
 
     function _buildDomainSeparator() private view returns (bytes32) {

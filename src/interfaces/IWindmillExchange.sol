@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.23;
 
-import { Order, OrderIntent } from "../types/OrderTypes.sol";
+import { Order, OrderIntent, CancelOrderIntent } from "../types/OrderTypes.sol";
 
 interface IWindmillExchange {
     event ProtocolFeeUpdated(address indexed treasury, uint256 protocolFeeBps);
@@ -30,6 +30,9 @@ interface IWindmillExchange {
     event OrderIntentConsumed(
         address indexed maker, uint256 indexed nonce, address indexed relayer, uint256 orderId
     );
+    event OrderIntentCancelled(
+        address indexed maker, uint256 indexed nonce, address indexed relayer
+    );
 
     function createOrder(
         address tokenIn,
@@ -53,6 +56,16 @@ interface IWindmillExchange {
     function createOrderWithSignature(OrderIntent calldata intent, bytes calldata signature)
         external
         returns (uint256 orderId);
+
+    /// @notice Consumes a maker's next intent nonce so no relayer can submit a pending intent
+    ///         with that nonce. The maker's ERC-20 allowance is unchanged.
+    /// @dev The signature must be over the EIP-712 `CancelOrderIntent` typed data; this is a
+    ///      distinct primary type from `OrderIntent` so the two signatures are not interchangeable.
+    ///      Unlike `createOrderWithSignature`, this works even after `intent.deadline` so an expired
+    ///      current nonce can be cleared to unblock later intents.
+    /// @param intent Signed cancellation intent whose nonce must match `orderIntentNonces(maker)`.
+    /// @param signature 65-byte ECDSA signature over the EIP-712 `CancelOrderIntent`.
+    function cancelOrderIntent(CancelOrderIntent calldata intent, bytes calldata signature) external;
 
     /// @notice Returns the next order intent nonce for a maker.
     /// @param maker Address that signs order intents.

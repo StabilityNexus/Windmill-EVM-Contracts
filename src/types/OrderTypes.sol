@@ -39,6 +39,15 @@ struct OrderIntent {
     uint256 deadline;
 }
 
+/// @notice Maker-signed request to retire a pending `OrderIntent` nonce without touching the
+///         maker's ERC-20 allowance.
+/// @dev    Uses a distinct EIP-712 primary type so an order-creation signature cannot cancel an
+///         intent, and a cancellation signature cannot create an order.
+struct CancelOrderIntent {
+    address maker;
+    uint256 nonce;
+}
+
 function pairKeyOf(address tokenA, address tokenB) pure returns (bytes32) {
     (address t0, address t1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
     return keccak256(abi.encodePacked(t0, t1));
