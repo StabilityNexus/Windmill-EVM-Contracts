@@ -32,7 +32,6 @@ error ExchangePaused();
 error InvalidProtocolFee();
 error MismatchedValue();
 error NativeEthNotSupported();
-error EthTransferFailed();
 error InsufficientGasForPayout();
 error KeeperDeadlineExpired();
 error EmptyCounterOrders();
@@ -98,26 +97,12 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         emit OwnershipTransferred(oldOwner, newOwner);
     }
 
-    function _safeTransferTokenOrETH(address token, address to, uint256 amount) private {
-        if (amount == 0) return;
-        if (token == WETH) {
-            if (address(this).balance < amount && IERC20(WETH).balanceOf(address(this)) >= amount) {
-                IWETH(WETH).withdraw(amount);
-            }
-            if (address(this).balance >= amount) {
-                (bool success,) = to.call{ value: amount }("");
-                if (!success) revert EthTransferFailed();
-                return;
-            }
-        }
-        TokenTransfer.safeTransfer(token, to, amount);
-    }
-
     uint256 private constant DUST_ETH_CALL_GAS = 10_000;
     uint256 private constant MAKER_ETH_CALL_GAS = 100_000;
+    uint256 private constant FEE_ETH_CALL_GAS = 100_000;
     uint256 private constant WETH_FALLBACK_GAS_RESERVE = 150_000;
 
-    /// @dev Bounds ETH sends, falls back to WETH on rejection, and can require enough maker gas.
+    /// @dev Bounds ETH sends, falls back to WETH on rejection, and can require enough payout gas.
     function _safeTransferWithWethFallback(
         address token,
         address to,
@@ -467,9 +452,11 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             MAKER_ETH_CALL_GAS,
             true
         );
-        _safeTransferTokenOrETH(buy.tokenIn, msg.sender, keeperFee);
+        _safeTransferWithWethFallback(buy.tokenIn, msg.sender, keeperFee, FEE_ETH_CALL_GAS, true);
         if (protocolFee > 0 && treasury != address(0)) {
-            _safeTransferTokenOrETH(buy.tokenIn, treasury, protocolFee);
+            _safeTransferWithWethFallback(
+                buy.tokenIn, treasury, protocolFee, FEE_ETH_CALL_GAS, true
+            );
         }
         if (s.buyDustRefund > 0) {
             _safeTransferWithWethFallback(

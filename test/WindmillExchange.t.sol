@@ -121,7 +121,7 @@ contract MockWETH is MockERC20 {
     }
 }
 
-contract RejectETHReceiver {
+contract NonPayableETHReceiver {
     function approveToken(address token, address spender) external {
         MockERC20(token).approve(spender, type(uint256).max);
     }
@@ -141,60 +141,42 @@ contract RejectETHReceiver {
         exchange.cancelOrder(orderId);
     }
 
+    function matchOrders(
+        WindmillExchange exchange,
+        uint256 buyOrderId,
+        uint256 sellOrderId,
+        uint256 deadline
+    ) external {
+        exchange.matchOrders(buyOrderId, sellOrderId, deadline);
+    }
+
+    function matchOrdersBatch(
+        WindmillExchange exchange,
+        uint256 orderId,
+        uint256[] calldata counterOrderIds,
+        uint256 deadline
+    ) external {
+        exchange.matchOrdersBatch(orderId, counterOrderIds, deadline);
+    }
+}
+
+contract RejectETHReceiver is NonPayableETHReceiver {
     receive() external payable {
         revert("ETH not accepted");
     }
 }
 
-contract GasGriefingETHReceiver {
-    function approveToken(address token, address spender) external {
-        MockERC20(token).approve(spender, type(uint256).max);
-    }
-
-    function createOrder(
-        WindmillExchange exchange,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 startPrice,
-        bool isBuy
-    ) external returns (uint256) {
-        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
-    }
-
-    function cancelOrder(WindmillExchange exchange, uint256 orderId) external {
-        exchange.cancelOrder(orderId);
-    }
-
+contract GasGriefingETHReceiver is NonPayableETHReceiver {
     receive() external payable {
         while (true) { }
     }
 }
 
 /// @dev Accepts ETH but spends gas in receive(), like a wallet that records each deposit.
-contract StorageWritingETHReceiver {
+contract StorageWritingETHReceiver is NonPayableETHReceiver {
     uint256 public lastDeposit;
     uint256 public lastBlock;
     uint256 public depositCount;
-
-    function approveToken(address token, address spender) external {
-        MockERC20(token).approve(spender, type(uint256).max);
-    }
-
-    function createOrder(
-        WindmillExchange exchange,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 startPrice,
-        bool isBuy
-    ) external returns (uint256) {
-        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
-    }
-
-    function cancelOrder(WindmillExchange exchange, uint256 orderId) external {
-        exchange.cancelOrder(orderId);
-    }
 
     receive() external payable {
         lastDeposit = msg.value;
@@ -203,22 +185,7 @@ contract StorageWritingETHReceiver {
     }
 }
 
-contract ReturnDataBombETHReceiver {
-    function approveToken(address token, address spender) external {
-        MockERC20(token).approve(spender, type(uint256).max);
-    }
-
-    function createOrder(
-        WindmillExchange exchange,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 startPrice,
-        bool isBuy
-    ) external returns (uint256) {
-        return exchange.createOrder(tokenIn, tokenOut, amountIn, startPrice, 0, 0, 0, 0, isBuy);
-    }
-
+contract ReturnDataBombETHReceiver is NonPayableETHReceiver {
     receive() external payable {
         assembly {
             // Allocate and revert with 32 KB (< 10_000 gas) to test returndata-bomb immunity.
@@ -1869,6 +1836,374 @@ contract WindmillExchangeTest is Test {
         assertEq(weth.balanceOf(address(exchange)), 0);
         assertEq(address(exchange).balance, 0);
         assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function test_nativeETH_treasuryAndKeeperHappyPath() public {
+        address treasuryAddr = makeAddr("treasury");
+        address keeperAddr = makeAddr("keeper");
+        exchange.setProtocolFee(treasuryAddr, 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        uint256 keeperETHBefore = keeperAddr.balance;
+        uint256 treasuryETHBefore = treasuryAddr.balance;
+
+        vm.prank(keeperAddr);
+        exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(keeperAddr.balance - keeperETHBefore, 0.1 ether);
+        assertEq(treasuryAddr.balance - treasuryETHBefore, 2 ether);
+        assertEq(weth.balanceOf(keeperAddr), 0);
+        assertEq(weth.balanceOf(treasuryAddr), 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_nativeETH_nonPayableAndRejectingTreasuryPaidInWeth() public {
+        NonPayableETHReceiver nonPayableTreasury = new NonPayableETHReceiver();
+        RejectETHReceiver rejectTreasury = new RejectETHReceiver();
+
+        address[2] memory treasuries = [address(nonPayableTreasury), address(rejectTreasury)];
+        for (uint256 i = 0; i < treasuries.length; i++) {
+            address treasuryAddr = treasuries[i];
+            exchange.setProtocolFee(treasuryAddr, 200);
+
+            vm.prank(alice);
+            uint256 buyId = exchange.createOrder{ value: 100 ether }(
+                address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+            );
+            vm.prank(bob);
+            uint256 sellId = exchange.createOrder(
+                address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+            );
+
+            uint256 bobETHBefore = bob.balance;
+            uint256 keeperETHBefore = address(this).balance;
+            exchange.matchOrders(buyId, sellId, block.timestamp + 1);
+
+            assertFalse(exchange.getOrder(buyId).active);
+            assertFalse(exchange.getOrder(sellId).active);
+            assertEq(bob.balance - bobETHBefore, 97.9 ether);
+            assertEq(address(this).balance - keeperETHBefore, 0.1 ether);
+            assertEq(weth.balanceOf(treasuryAddr), 2 ether);
+            assertEq(treasuryAddr.balance, 0);
+            assertEq(weth.balanceOf(address(exchange)), 0);
+            assertEq(address(exchange).balance, 0);
+            assertEq(tokenB.balanceOf(address(exchange)), 0);
+        }
+    }
+
+    function test_nativeETH_nonPayableAndRejectingKeeperPaidInWeth() public {
+        NonPayableETHReceiver nonPayableKeeper = new NonPayableETHReceiver();
+        RejectETHReceiver rejectKeeper = new RejectETHReceiver();
+        address treasuryAddr = makeAddr("treasury");
+        exchange.setProtocolFee(treasuryAddr, 200);
+
+        NonPayableETHReceiver[2] memory keepers =
+            [nonPayableKeeper, NonPayableETHReceiver(address(rejectKeeper))];
+        for (uint256 i = 0; i < keepers.length; i++) {
+            NonPayableETHReceiver keeper = keepers[i];
+
+            vm.prank(alice);
+            uint256 buyId = exchange.createOrder{ value: 100 ether }(
+                address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+            );
+            vm.prank(bob);
+            uint256 sellId = exchange.createOrder(
+                address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+            );
+
+            uint256 bobETHBefore = bob.balance;
+            uint256 treasuryETHBefore = treasuryAddr.balance;
+            keeper.matchOrders(exchange, buyId, sellId, block.timestamp + 1);
+
+            assertFalse(exchange.getOrder(buyId).active);
+            assertFalse(exchange.getOrder(sellId).active);
+            assertEq(bob.balance - bobETHBefore, 97.9 ether);
+            assertEq(treasuryAddr.balance - treasuryETHBefore, 2 ether);
+            assertEq(weth.balanceOf(address(keeper)), 0.1 ether);
+            assertEq(address(keeper).balance, 0);
+            assertEq(weth.balanceOf(address(exchange)), 0);
+            assertEq(address(exchange).balance, 0);
+        }
+    }
+
+    function test_nativeETH_rejectingTreasuryAndKeeperBothPaidInWeth() public {
+        RejectETHReceiver rejectTreasury = new RejectETHReceiver();
+        RejectETHReceiver rejectKeeper = new RejectETHReceiver();
+        exchange.setProtocolFee(address(rejectTreasury), 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        rejectKeeper.matchOrders(exchange, buyId, sellId, block.timestamp + 1);
+
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(weth.balanceOf(address(rejectKeeper)), 0.1 ether);
+        assertEq(weth.balanceOf(address(rejectTreasury)), 2 ether);
+        assertEq(address(rejectKeeper).balance, 0);
+        assertEq(address(rejectTreasury).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_nativeETH_gasGriefingTreasuryCannotDrainKeeper() public {
+        GasGriefingETHReceiver griefTreasury = new GasGriefingETHReceiver();
+        exchange.setProtocolFee(address(griefTreasury), 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        uint256 keeperETHBefore = address(this).balance;
+        uint256 gasBefore = gasleft();
+        exchange.matchOrders{ gas: 5_000_000 }(buyId, sellId, block.timestamp + 1);
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertLt(gasUsed, 450_000, "treasury payout gas must remain bounded");
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(address(this).balance - keeperETHBefore, 0.1 ether);
+        assertEq(weth.balanceOf(address(griefTreasury)), 2 ether);
+        assertEq(address(griefTreasury).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_nativeETH_gasGriefingKeeperPaidInWeth() public {
+        GasGriefingETHReceiver griefKeeper = new GasGriefingETHReceiver();
+        address treasuryAddr = makeAddr("treasury");
+        exchange.setProtocolFee(treasuryAddr, 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        uint256 treasuryETHBefore = treasuryAddr.balance;
+        uint256 gasBefore = gasleft();
+        griefKeeper.matchOrders{ gas: 5_000_000 }(exchange, buyId, sellId, block.timestamp + 1);
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertLt(gasUsed, 450_000, "keeper payout gas must remain bounded");
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(treasuryAddr.balance - treasuryETHBefore, 2 ether);
+        assertEq(weth.balanceOf(address(griefKeeper)), 0.1 ether);
+        assertEq(address(griefKeeper).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_nativeETH_returnDataBombTreasuryAndKeeperPaidInWeth() public {
+        ReturnDataBombETHReceiver bombTreasury = new ReturnDataBombETHReceiver();
+        ReturnDataBombETHReceiver bombKeeper = new ReturnDataBombETHReceiver();
+        exchange.setProtocolFee(address(bombTreasury), 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 beforeMatch = vm.snapshotState();
+        vm.etch(address(bombTreasury), type(RejectETHReceiver).runtimeCode);
+        vm.etch(address(bombKeeper), type(RejectETHReceiver).runtimeCode);
+        uint256 gasBefore = gasleft();
+        bombKeeper.matchOrders(exchange, buyId, sellId, block.timestamp + 1);
+        uint256 plainRevertGas = gasBefore - gasleft();
+        assertTrue(vm.revertToStateAndDelete(beforeMatch));
+
+        uint256 bobETHBefore = bob.balance;
+        vm.expectCall(address(bombKeeper), 0.1 ether, bytes(""));
+        vm.expectCall(address(bombTreasury), 2 ether, bytes(""));
+        gasBefore = gasleft();
+        bombKeeper.matchOrders(exchange, buyId, sellId, block.timestamp + 1);
+        uint256 largeRevertGas = gasBefore - gasleft();
+
+        assertLt(largeRevertGas, plainRevertGas + 16_000, "large revert data must not be copied");
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(weth.balanceOf(address(bombKeeper)), 0.1 ether);
+        assertEq(weth.balanceOf(address(bombTreasury)), 2 ether);
+        assertEq(address(bombKeeper).balance, 0);
+        assertEq(address(bombTreasury).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+    }
+
+    function test_nativeETH_prefunded_rejectingTreasuryAndKeeperPaidInWeth() public {
+        RejectETHReceiver rejectTreasury = new RejectETHReceiver();
+        RejectETHReceiver rejectKeeper = new RejectETHReceiver();
+        exchange.setProtocolFee(address(rejectTreasury), 200);
+
+        vm.prank(alice);
+        weth.deposit{ value: 100 ether }();
+        vm.prank(alice);
+        uint256 buyId =
+            exchange.createOrder(address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true);
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 sellerPayout = 97.9 ether;
+        uint256 keeperFee = 0.1 ether;
+        uint256 protocolFee = 2 ether;
+        vm.deal(address(exchange), keeperFee + protocolFee);
+
+        uint256 bobETHBefore = bob.balance;
+        vm.expectCall(address(weth), abi.encodeCall(MockWETH.withdraw, (sellerPayout)), 1);
+        vm.expectCall(address(weth), abi.encodeCall(MockWETH.withdraw, (keeperFee)), 0);
+        vm.expectCall(address(weth), abi.encodeCall(MockWETH.withdraw, (protocolFee)), 0);
+        rejectKeeper.matchOrders(exchange, buyId, sellId, block.timestamp + 1);
+
+        assertEq(bob.balance - bobETHBefore, sellerPayout);
+        assertEq(weth.balanceOf(address(rejectKeeper)), keeperFee);
+        assertEq(weth.balanceOf(address(rejectTreasury)), protocolFee);
+        assertEq(address(rejectKeeper).balance, 0);
+        assertEq(address(rejectTreasury).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), keeperFee + protocolFee);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function test_nativeETH_batchNotBlockedByRejectingOrGriefingTreasuryAndKeeper() public {
+        GasGriefingETHReceiver griefTreasury = new GasGriefingETHReceiver();
+        ReturnDataBombETHReceiver bombKeeper = new ReturnDataBombETHReceiver();
+        exchange.setProtocolFee(address(griefTreasury), 200);
+
+        address charlie = makeAddr("charlie");
+        tokenB.mint(charlie, 100 ether);
+        vm.prank(charlie);
+        tokenB.approve(address(exchange), type(uint256).max);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 200 ether }(
+            address(weth), address(tokenB), 200 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 bobSellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+        vm.prank(charlie);
+        uint256 charlieSellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256[] memory sellIds = new uint256[](2);
+        sellIds[0] = bobSellId;
+        sellIds[1] = charlieSellId;
+
+        uint256 bobETHBefore = bob.balance;
+        uint256 charlieETHBefore = charlie.balance;
+        bombKeeper.matchOrdersBatch{ gas: 5_000_000 }(exchange, buyId, sellIds, block.timestamp + 1);
+
+        assertFalse(exchange.getOrder(buyId).active);
+        assertFalse(exchange.getOrder(bobSellId).active);
+        assertFalse(exchange.getOrder(charlieSellId).active);
+        assertEq(bob.balance - bobETHBefore, 97.9 ether);
+        assertEq(charlie.balance - charlieETHBefore, 97.9 ether);
+        assertEq(weth.balanceOf(address(bombKeeper)), 0.2 ether);
+        assertEq(weth.balanceOf(address(griefTreasury)), 4 ether);
+        assertEq(address(bombKeeper).balance, 0);
+        assertEq(address(griefTreasury).balance, 0);
+        assertEq(weth.balanceOf(address(exchange)), 0);
+        assertEq(address(exchange).balance, 0);
+        assertEq(tokenB.balanceOf(address(exchange)), 0);
+    }
+
+    function test_nativeETH_lowGasFeePayoutRevertsInsteadOfPayingWeth() public {
+        address treasuryAddr = makeAddr("treasury");
+        exchange.setProtocolFee(treasuryAddr, 200);
+
+        vm.prank(alice);
+        uint256 buyId = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        // Pass enough gas to clear sell.maker (>250k) but starve keeperFee (<=250k remaining).
+        vm.expectRevert(InsufficientGasForPayout.selector);
+        exchange.matchOrders{ gas: 310_000 }(buyId, sellId, block.timestamp + 1);
+
+        // Pass enough gas to clear sell.maker and keeperFee (>250k) but starve treasury (<=250k).
+        vm.expectRevert(InsufficientGasForPayout.selector);
+        exchange.matchOrders{ gas: 325_000 }(buyId, sellId, block.timestamp + 1);
+
+        assertTrue(exchange.getOrder(buyId).active);
+        assertTrue(exchange.getOrder(sellId).active);
+        assertEq(weth.balanceOf(treasuryAddr), 0);
+        assertEq(weth.balanceOf(address(this)), 0);
+
+        uint256 treasuryETHBefore = treasuryAddr.balance;
+        exchange.matchOrders{ gas: 5_000_000 }(buyId, sellId, block.timestamp + 1);
+        assertEq(treasuryAddr.balance - treasuryETHBefore, 2 ether);
+        assertEq(weth.balanceOf(treasuryAddr), 0);
+    }
+
+    function test_nativeETH_zeroProtocolFeeAndDustFeePaths() public {
+        // 1. Zero protocolFeeBps with zero-address treasury skips treasury payout.
+        exchange.setProtocolFee(address(0), 0);
+        vm.prank(alice);
+        uint256 buyId1 = exchange.createOrder{ value: 100 ether }(
+            address(weth), address(tokenB), 100 ether, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId1 = exchange.createOrder(
+            address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
+        );
+
+        uint256 bobETHBefore = bob.balance;
+        exchange.matchOrders(buyId1, sellId1, block.timestamp + 1);
+        assertEq(bob.balance - bobETHBefore, 99.9 ether);
+
+        // 2. Non-zero protocolFeeBps with sub-threshold notional where protocolFee == 0 and keeperFee == 0.
+        NonPayableETHReceiver nonPayableTreasury = new NonPayableETHReceiver();
+        exchange.setProtocolFee(address(nonPayableTreasury), 200);
+        vm.prank(alice);
+        uint256 buyId2 = exchange.createOrder{ value: 49 }(
+            address(weth), address(tokenB), 49, RAY, 0, 0, 0, 0, true
+        );
+        vm.prank(bob);
+        uint256 sellId2 =
+            exchange.createOrder(address(tokenB), address(weth), 49, RAY, 0, 0, 0, 0, false);
+
+        bobETHBefore = bob.balance;
+        exchange.matchOrders(buyId2, sellId2, block.timestamp + 1);
+        assertEq(bob.balance - bobETHBefore, 49);
+        assertEq(weth.balanceOf(address(nonPayableTreasury)), 0);
+        assertEq(address(nonPayableTreasury).balance, 0);
     }
 
     function test_protocolFees_setFeeAndRespectCap() public {
