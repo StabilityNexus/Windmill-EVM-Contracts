@@ -87,11 +87,7 @@ library PriceCurve {
             }
         }
 
-        if (slope == type(int256).min) {
-            return MathUtils.clamp(minPrice, minPrice, maxPrice);
-        }
-
-        uint256 slopeAbs = uint256(-slope);
+        uint256 slopeAbs = MathUtils.abs(slope);
 
         unchecked {
             uint256 decrement = slopeAbs * elapsed;
