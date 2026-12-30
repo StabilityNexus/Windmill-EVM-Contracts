@@ -7,6 +7,7 @@ import { IWindmillExchange } from "../src/interfaces/IWindmillExchange.sol";
 import { MockERC20 as DecimalMockERC20 } from "../src/mocks/MockERC20.sol";
 import { Order } from "../src/types/OrderTypes.sol";
 import { MathUtils } from "../src/libraries/MathUtils.sol";
+import { PriceCurve } from "../src/libraries/PriceCurve.sol";
 import {
     ZeroAddress,
     SameToken,
@@ -2661,5 +2662,36 @@ contract WindmillExchangeTest is Test {
             _assertRayDiv3TwoStage(followUp, false);
             _assertRayDiv3TwoStage(followUp, true);
         }
+    }
+
+    /// @notice Verifies PriceCurve handles `type(int256).min` slope without short-circuiting to
+    /// `minPrice` when `startPrice - 2^255 * elapsed` remains above `minPrice`.
+    function test_priceCurve_minInt256Slope_evaluatesLinearDecrement() public pure {
+        Order memory order = Order({
+            id: 1,
+            maker: address(1),
+            isBuy: true,
+            active: true,
+            tokenIn: address(2),
+            tokenOut: address(3),
+            amountIn: 1,
+            remainingIn: 1,
+            startPrice: type(uint256).max,
+            slope: type(int256).min,
+            minPrice: 0,
+            maxPrice: 0,
+            createdAt: 0,
+            expiry: 0
+        });
+
+        assertEq(PriceCurve.currentPriceAtTime(order, 0), type(uint256).max);
+        assertEq(PriceCurve.currentPriceAtTime(order, 1), type(uint256).max - 2 ** 255);
+
+        order.minPrice = 100;
+        assertEq(PriceCurve.currentPriceAtTime(order, 1), type(uint256).max - 2 ** 255);
+        assertEq(PriceCurve.currentPriceAtTime(order, 2), 100);
+
+        order.startPrice = 200;
+        assertEq(PriceCurve.currentPriceAtTime(order, 1), 100);
     }
 }
