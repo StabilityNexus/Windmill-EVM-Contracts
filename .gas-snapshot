@@ -88,7 +88,7 @@ WindmillExchangeTest:test_nativeETH_batchNotBlockedByRejectingOrGriefingTreasury
 WindmillExchangeTest:test_nativeETH_gasGriefingKeeperPaidInWeth() (gas: 1149930)
 WindmillExchangeTest:test_nativeETH_gasGriefingMakerCannotDrainKeeper() (gas: 1096181)
 WindmillExchangeTest:test_nativeETH_gasGriefingTreasuryCannotDrainKeeper() (gas: 1119734)
-WindmillExchangeTest:test_nativeETH_lowGasFeePayoutRevertsInsteadOfPayingWeth() (gas: 761459)
+WindmillExchangeTest:test_nativeETH_lowGasFeePayoutRevertsInsteadOfPayingWeth() (gas: 798092)
 WindmillExchangeTest:test_nativeETH_lowGasMakerPayoutRevertsInsteadOfPayingWeth() (gas: 621438)
 WindmillExchangeTest:test_nativeETH_nonPayableAndRejectingKeeperPaidInWeth() (gas: 1950685)
 WindmillExchangeTest:test_nativeETH_nonPayableAndRejectingTreasuryPaidInWeth() (gas: 1924793)

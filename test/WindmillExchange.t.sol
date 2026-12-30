@@ -2153,9 +2153,11 @@ contract WindmillExchangeTest is Test {
             address(tokenB), address(weth), 100 ether, RAY, 0, 0, 0, 0, false
         );
 
+        exchange.setProtocolFee(address(0), 0);
         // Pass enough gas to clear sell.maker (>250k) but starve keeperFee (<=250k remaining).
         vm.expectRevert(InsufficientGasForPayout.selector);
         exchange.matchOrders{ gas: 310_000 }(buyId, sellId, block.timestamp + 1);
+        exchange.setProtocolFee(treasuryAddr, 200);
 
         // Pass enough gas to clear sell.maker and keeperFee (>250k) but starve treasury (<=250k).
         vm.expectRevert(InsufficientGasForPayout.selector);
