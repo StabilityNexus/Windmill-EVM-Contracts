@@ -229,8 +229,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
         order.active = false;
         _removeOrderFromPair(tokenIn, tokenOut, orderId);
 
-        // Interaction
-        _safeTransferTokenOrETH(tokenIn, msg.sender, refund);
+        // Interaction: refunded like a maker payout, so a maker that rejects ETH gets WETH.
+        _safeTransferWithWethFallback(tokenIn, msg.sender, refund, MAKER_ETH_CALL_GAS, true);
 
         emit OrderCancelled(orderId, msg.sender, refund);
     }
