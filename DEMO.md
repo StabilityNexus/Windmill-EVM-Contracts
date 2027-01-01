@@ -57,6 +57,8 @@ Use these exact values when filling out the form on `http://localhost:3000/dashb
 | **Max Price** | `0` | `0` | `0` = No ceiling limit |
 | **Expiry** | *Leave Empty* | *Leave Empty* | Blank = No expiration |
 
+> **Note:** The buy form opens with **Token In** `WETH` and **Token Out** `USDC`, and clicking **`Buy Order`** does not change them. Set **Token In** to `USDC` and **Token Out** to `WETH` before placing the buy.
+
 ---
 
 ### 📉 Preset 2: Dynamic Dutch Auction Match (Decaying Price Curve)
