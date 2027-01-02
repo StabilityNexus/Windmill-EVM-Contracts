@@ -6,12 +6,14 @@ on:
     paths:
       - "src/**"
       - "foundry.toml"
+      - "slither.config.json"
       - ".github/workflows/security-slither.yml"
   push:
     branches: [main]
     paths:
       - "src/**"
       - "foundry.toml"
+      - "slither.config.json"
       - ".github/workflows/security-slither.yml"
   # Weekly scheduled scan catches issues even when no PR triggers it.
   schedule:
@@ -20,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  security-events: write
 
 concurrency:
   group: slither-${{ github.ref }}
@@ -44,9 +47,19 @@ jobs:
       - name: Install dependencies
         run: forge install foundry-rs/forge-std
 
-      # Uses Trail of Bits' maintained action.
+      # Uses Trail of Bits' maintained action. Fails the job on any High finding.
       - name: Run Slither
+        id: slither
         uses: crytic/slither-action@v0.4.2
         with:
           target: "."
-          slither-args: --filter-paths "lib|test|script|broadcast|cache|out"
+          slither-config: slither.config.json
+          fail-on: high
+          sarif: results.sarif
+
+      # Fork PRs get a read-only token, so only same-repo runs upload to code scanning.
+      - name: Upload SARIF to code scanning
+        if: always() && steps.slither.outputs.sarif != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.slither.outputs.sarif }}

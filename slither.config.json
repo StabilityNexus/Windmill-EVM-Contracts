@@ -1,0 +1,5 @@
+{
+  "filter_paths": "lib|test|script|broadcast|cache|out|src/mocks",
+  "exclude_informational": true,
+  "exclude_optimization": true
+}
