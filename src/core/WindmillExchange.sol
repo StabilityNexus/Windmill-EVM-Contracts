@@ -105,6 +105,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
                 IWETH(WETH).withdraw(amount);
             }
             if (address(this).balance >= amount) {
+                // `to` is the keeper or the owner-set treasury being paid what it is owed.
+                // slither-disable-next-line arbitrary-send-eth
                 (bool success,) = to.call{ value: amount }("");
                 if (!success) revert EthTransferFailed();
                 return;
@@ -142,6 +144,7 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
                     }
                     if (success) return;
                     // Re-wrap failed sends so the WETH fallback remains backed.
+                    // slither-disable-next-line arbitrary-send-eth
                     IWETH(WETH).deposit{ value: amount }();
                 }
             } else if (revertOnLowGas) {
@@ -149,6 +152,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             } else if (
                 IERC20(WETH).balanceOf(address(this)) < amount && address(this).balance >= amount
             ) {
+                // Wraps into the fixed WETH contract, not a user address.
+                // slither-disable-next-line arbitrary-send-eth
                 IWETH(WETH).deposit{ value: amount }();
             }
         }
@@ -207,6 +212,8 @@ contract WindmillExchange is OrderStorage, PairStorage, IWindmillExchange, Reent
             if (msg.value > 0) revert NativeEthNotSupported();
             uint256 balBefore = IERC20(tokenIn).balanceOf(address(this));
             TokenTransfer.safeTransferFrom(tokenIn, msg.sender, address(this), amountIn);
+            // createOrder is nonReentrant, so the token cannot re-enter between the two reads.
+            // slither-disable-next-line reentrancy-balance
             if (IERC20(tokenIn).balanceOf(address(this)) - balBefore != amountIn) {
                 revert UnsupportedTokenBehavior();
             }
